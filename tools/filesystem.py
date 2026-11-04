@@ -5,6 +5,7 @@ import shutil
 import asyncio
 import codecs
 import io
+import itertools
 import os
 import json
 import re
@@ -113,24 +114,34 @@ def _log_access(action: str, path: str, details: str = "") -> None:
         pass  # Don't fail main operation due to logging
 
 
+_audit_seq = itertools.count()
+
+
+def _open_new_audit_file(session_dir: Path, suffix: str, **open_kwargs):
+    """Open a new audit file. A clock tick can hold several events, and "w" would erase all but the last."""
+    timestamp = datetime.now().strftime("%H-%M-%S_%f")
+    while True:
+        try:
+            return open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+        except FileExistsError:
+            pass
+
+
 def _log_destructive_op(action: str, path: str, before_content: Optional[str] = None) -> None:
     """Log a destructive operation with before-state content."""
     if AUDIT_DISABLED:
         return
     try:
         session_dir = _get_audit_session_dir()
-        timestamp = datetime.now().strftime("%H-%M-%S_%f")
-        
+
         # Sanitize filename from path
         safe_name = Path(path).name.replace("/", "_").replace("\\", "_")
         if not safe_name:
             safe_name = "unknown"
         
-        audit_file = session_dir / f"{timestamp}_{action}_{safe_name}"
-        
         # Write before-state content
         content_to_write = before_content if before_content is not None else "[No previous content - new file]"
-        with open(audit_file, "w", encoding="utf-8", newline="") as f:
+        with _open_new_audit_file(session_dir, f"{action}_{safe_name}", newline="") as f:
             f.write(f"# AUDIT: {action.upper()} operation on {path}\n")
             f.write(f"# Timestamp: {datetime.now().isoformat()}\n")
             f.write(f"# Original path: {path}\n")

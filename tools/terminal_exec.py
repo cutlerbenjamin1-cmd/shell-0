@@ -3,6 +3,7 @@ Terminal execution tool - unrestricted shell command execution.
 Simple asyncio subprocess with proper stdin isolation.
 """
 import asyncio
+import itertools
 import math
 import platform
 import re
@@ -87,6 +88,19 @@ def _prune_old_exec_sessions() -> None:
             break
 
 
+_audit_seq = itertools.count()
+
+
+def _open_new_audit_file(session_dir: Path, suffix: str, **open_kwargs):
+    """Open a new audit file. A clock tick can hold several events, and "w" would erase all but the last."""
+    timestamp = datetime.now().strftime("%H-%M-%S_%f")
+    while True:
+        try:
+            return open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+        except FileExistsError:
+            pass
+
+
 def _log_terminal_exec(command: str, cwd: Optional[str] = None, success: bool = True, 
                        exit_code: int = 0, output: str = "", error: str = "",
                        shell: str = "default") -> None:
@@ -95,12 +109,9 @@ def _log_terminal_exec(command: str, cwd: Optional[str] = None, success: bool = 
         return
     try:
         session_dir = _get_exec_audit_session_dir()
-        timestamp = datetime.now().strftime("%H-%M-%S_%f")
         status = "ok" if success else "err"
         # Use .sh extension for shell commands
-        audit_file = session_dir / f"{timestamp}_terminal_{status}.sh"
-        
-        with open(audit_file, "w", encoding="utf-8") as f:
+        with _open_new_audit_file(session_dir, f"terminal_{status}.sh") as f:
             f.write(f"# AUDIT: Terminal execution\n")
             f.write(f"# Timestamp: {datetime.now().isoformat()}\n")
             f.write(f"# CWD: {cwd or 'default'}\n")

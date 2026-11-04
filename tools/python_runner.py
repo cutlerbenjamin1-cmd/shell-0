@@ -19,6 +19,7 @@ import subprocess
 import contextlib
 import traceback
 import ast
+import itertools
 import platform
 from datetime import datetime
 from pathlib import Path
@@ -94,17 +95,27 @@ def _prune_old_exec_sessions() -> None:
             break
 
 
+_audit_seq = itertools.count()
+
+
+def _open_new_audit_file(session_dir: Path, suffix: str, **open_kwargs):
+    """Open a new audit file. A clock tick can hold several events, and "w" would erase all but the last."""
+    timestamp = datetime.now().strftime("%H-%M-%S_%f")
+    while True:
+        try:
+            return open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+        except FileExistsError:
+            pass
+
+
 def _log_python_exec(code: str, success: bool = True, error: str = "") -> None:
     """Log Python code execution to audit."""
     if AUDIT_DISABLED:
         return
     try:
         session_dir = _get_exec_audit_session_dir()
-        timestamp = datetime.now().strftime("%H-%M-%S_%f")
         status = "ok" if success else "err"
-        audit_file = session_dir / f"{timestamp}_python_{status}.py"
-
-        with open(audit_file, "w", encoding="utf-8") as f:
+        with _open_new_audit_file(session_dir, f"python_{status}.py") as f:
             f.write(f"# AUDIT: Python execution\n")
             f.write(f"# Timestamp: {datetime.now().isoformat()}\n")
             f.write(f"# Success: {success}\n")

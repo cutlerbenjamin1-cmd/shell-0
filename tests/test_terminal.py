@@ -370,3 +370,13 @@ async def test_wsl_bg_kill_stops_only_its_own_task():
         await termmod.terminal_exec(bg_kill=bystander["task_id"])
         await asyncio.sleep(1)
     assert (await _wsl("pgrep -fc '[s]leep 31342' || true"))["output"] == "0"
+
+
+@pytest.mark.regression
+def test_audit_keeps_every_record_in_one_clock_tick(audit_on, frozen_clock):
+    # REGRESSION: commands finishing in one clock tick with the same status shared a
+    # record name, and only the last survived. (2026-11-04)
+    for i in range(3):
+        termmod._log_terminal_exec(f"echo {i}")
+    records = sorted(audit_on["exec_audit"].rglob("*_terminal_ok.sh"))
+    assert [f"echo {i}" in r.read_text(encoding="utf-8") for i, r in enumerate(records)] == [True] * 3

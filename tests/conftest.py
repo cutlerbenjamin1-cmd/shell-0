@@ -16,6 +16,7 @@ effects, so the suite must keep itself hermetic:
 import asyncio
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,19 @@ def audit_on(isolate_audit, monkeypatch):
     for mod in (filesystem, python_runner, js_runner, terminal_exec):
         monkeypatch.setattr(mod, "AUDIT_DISABLED", False)
     return isolate_audit
+
+
+class _FrozenClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 1, 1, 12, 0, 0, 123456)
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """Stop the clock, so any number of audit events land in one clock tick every time."""
+    for mod in (filesystem, python_runner, js_runner, terminal_exec):
+        monkeypatch.setattr(mod, "datetime", _FrozenClock)
 
 
 @pytest.fixture(autouse=True)

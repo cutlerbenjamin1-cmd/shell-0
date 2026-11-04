@@ -112,3 +112,13 @@ async def test_timeout_kills_process_tree(workdir):
                    else ["kill", "-9", str(pid)])
         _sp.run(cleanup, capture_output=True)
     assert not still_alive, "grandchild survived the timeout kill"
+
+
+@pytest.mark.regression
+def test_audit_keeps_every_record_in_one_clock_tick(audit_on, frozen_clock):
+    # REGRESSION: runs finishing in one clock tick with the same status shared a record
+    # name, and only the last survived. (2026-11-04)
+    for i in range(3):
+        jsmod._log_js_exec(f"let x = {i}")
+    records = sorted(audit_on["exec_audit"].rglob("*_js_ok.js"))
+    assert [f"let x = {i}" in r.read_text(encoding="utf-8") for i, r in enumerate(records)] == [True] * 3

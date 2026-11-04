@@ -6,6 +6,7 @@ lightweight resource guards and persistent state on disk.
 """
 import asyncio
 import contextlib
+import itertools
 import os
 import platform
 import signal
@@ -105,16 +106,27 @@ def _prune_old_exec_sessions():
             break
 
 
+_audit_seq = itertools.count()
+
+
+def _open_new_audit_file(session_dir: Path, suffix: str, **open_kwargs):
+    """Open a new audit file. A clock tick can hold several events, and "w" would erase all but the last."""
+    timestamp = datetime.now().strftime("%H-%M-%S_%f")
+    while True:
+        try:
+            return open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+        except FileExistsError:
+            pass
+
+
 def _log_js_exec(code: str, success: bool = True, error: str = "") -> None:
     """Log JavaScript execution to audit."""
     if AUDIT_DISABLED:
         return
     try:
         session_dir = _get_exec_audit_session_dir()
-        timestamp = datetime.now().strftime("%H-%M-%S_%f")
         status = "ok" if success else "err"
-        audit_file = session_dir / f"{timestamp}_js_{status}.js"
-        with open(audit_file, "w", encoding="utf-8") as f:
+        with _open_new_audit_file(session_dir, f"js_{status}.js") as f:
             print("// AUDIT: JavaScript execution", file=f)
             print(f"// Timestamp: {datetime.now().isoformat()}", file=f)
             print(f"// Success: {success}", file=f)

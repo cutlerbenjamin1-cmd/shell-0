@@ -909,3 +909,35 @@ async def test_diff_flags_line_endings_only_change(tmp_path):
     r = await fsmod.fs(action="diff", path_a=str(a), path_b=str(b))
     assert r["changed"] is False
     assert "line endings" in r["note"]
+
+
+# ------------------------------ audit file names ------------------------------
+
+@pytest.mark.regression
+async def test_audit_keeps_every_snapshot_in_one_clock_tick(tmp_path, audit_on, frozen_clock):
+    # REGRESSION: a snapshot was named from a timestamp, the action and the file name, so
+    # two writes in one clock tick (about 15ms on Windows) shared a name and the second
+    # erased the first, losing the contents the audit exists to keep. This is also what
+    # made test_append_and_insert_are_audited flaky. (2026-11-04)
+    p = tmp_path / "log.txt"
+    p.write_bytes(b"0\n")
+    for i in range(1, 6):
+        await fsmod.fs(action="write", path=str(p), content=f"{i}\n", mode="append")
+    snaps = sorted(audit_on["fs_audit"].rglob("*_write_log.txt"))
+    assert len(snaps) == 5
+    # Name order must be write order: each snapshot holds one more line than the last.
+    for count, snap in enumerate(snaps, start=1):
+        before = snap.read_text(encoding="utf-8").split("=\n\n", 1)[1]
+        assert before == "".join(f"{n}\n" for n in range(count))
+
+
+@pytest.mark.regression
+def test_audit_never_overwrites_an_existing_file(tmp_path, frozen_clock, monkeypatch):
+    # The sequence number restarts in each process, and two servers started in the same
+    # second share a session folder, so a name can already be taken. (2026-11-04)
+    monkeypatch.setattr(fsmod, "_audit_seq", iter([0, 0, 1]))
+    with fsmod._open_new_audit_file(tmp_path, "a.txt") as f:
+        f.write("first")
+    with fsmod._open_new_audit_file(tmp_path, "a.txt") as f:
+        f.write("second")
+    assert sorted(p.read_text(encoding="utf-8") for p in tmp_path.iterdir()) == ["first", "second"]

@@ -100,6 +100,7 @@ read the incident first.
 | `shell='wsl'` has no quoting layer and can't hit other work | `test_terminal.py` shell='wsl' section | 2026-11-04: cmd -> wsl -> bash mangled quotes and `%VAR%`. Scripts now go over stdin, deadlines are enforced in Linux, and stops signal only that task's marker because other work shares the VM. |
 | Oversized output keeps its data | `test_regression.py::test_truncate_output_keeps_nested_data` + `::test_truncate_output_keeps_grep_matches_structured` + `::test_real_grep_through_the_cap` | 2026-11-04: a response over the cap with no top-level text field came back as `success:true` with no data, and grep/search results collapsed into a single preview string. |
 | Truncation marker can't be misread | `test_regression.py::test_truncate_marker_reports_the_real_line_number` | 2026-11-04: "resume offset <char position>" read as a value for `fs read`'s line-based `offset`. |
+| Audit entries survive one clock tick | `test_fs.py::test_audit_keeps_every_snapshot_in_one_clock_tick` + `::test_audit_never_overwrites_an_existing_file` + `test_audit_keeps_every_record_in_one_clock_tick` in `test_terminal.py`, `test_python_exec.py`, `test_js_exec.py` | 2026-11-04: audit files were named from a timestamp and opened with `"w"`, so two events in one clock tick (about 15ms on Windows) shared a name and the second erased the first. Names now carry a sequence number, and `"x"` refuses to overwrite. |
 
 ## Adding tests
 
