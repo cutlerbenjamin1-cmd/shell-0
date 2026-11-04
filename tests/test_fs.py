@@ -153,13 +153,28 @@ async def test_edit_text_not_found(tmp_path):
     assert p.read_text(encoding="utf-8") == "x = 1\n"
 
 
-async def test_edit_first_occurrence_only(tmp_path):
+@pytest.mark.regression
+async def test_edit_ambiguous_match_fails_and_writes_nothing(tmp_path):
+    # REGRESSION: edit silently replaced the first of several matches, so it could
+    # change the wrong occurrence. It now fails and names the lines. (2026-11-04)
     p = tmp_path / "dup.txt"
-    p.write_text("dup\ndup\n", encoding="utf-8")
+    p.write_bytes(b"dup\ndup\nkeep\n")
     r = await fsmod.fs(action="edit", path=str(p),
                        edits=[{"old_text": "dup", "new_text": "X"}])
+    assert r["success"] is False
+    assert "2 times" in r["match_results"][0]["reason"]
+    assert "[1, 2]" in r["match_results"][0]["reason"]
+    assert p.read_bytes() == b"dup\ndup\nkeep\n"
+
+
+async def test_edit_replace_all(tmp_path):
+    p = tmp_path / "dup.txt"
+    p.write_bytes(b"dup\ndup\nkeep\n")
+    r = await fsmod.fs(action="edit", path=str(p),
+                       edits=[{"old_text": "dup", "new_text": "X", "replace_all": True}])
     assert r["success"] is True
-    assert p.read_text(encoding="utf-8") == "X\ndup\n"
+    assert r["match_results"][0]["replacements"] == 2
+    assert p.read_bytes() == b"X\nX\nkeep\n"
 
 
 async def test_edit_missing_file(tmp_path):
@@ -169,14 +184,16 @@ async def test_edit_missing_file(tmp_path):
     assert "not found" in r["error"].lower()
 
 
-async def test_edit_preserve_indentation(tmp_path):
-    p = tmp_path / "ind.py"
-    p.write_text("    x = 1\n", encoding="utf-8")
+@pytest.mark.regression
+async def test_edit_does_not_reindent_new_text(tmp_path):
+    # REGRESSION: edit re-indented new_text to match old_text, which made dedenting
+    # impossible. new_text now lands exactly as sent. (2026-11-04)
+    p = tmp_path / "ind.txt"
+    p.write_bytes(b"class A:\n    keep = 1\n    other = 2\n")
     r = await fsmod.fs(action="edit", path=str(p),
-                       edits=[{"old_text": "    x = 1", "new_text": "x = 2"}],
-                       preserve_indentation=True)
+                       edits=[{"old_text": "    keep = 1\n", "new_text": "top_level = 1\n"}])
     assert r["success"] is True
-    assert p.read_text(encoding="utf-8") == "    x = 2\n"
+    assert p.read_bytes() == b"class A:\ntop_level = 1\n    other = 2\n"
 
 
 # ----------------------- delete / copy / move / dirs ------------------------
@@ -394,11 +411,49 @@ async def test_autofix_strips_code_fence(tmp_path):
     assert p.read_text(encoding="utf-8") == "x = 1\n"
 
 
-async def test_autofix_normalizes_smart_quotes(tmp_path):
-    p = tmp_path / "sq.txt"
-    content = "He said “hello” and it’s fine\n"
-    await fsmod.fs(action="write", path=str(p), content=content)
-    assert p.read_text(encoding="utf-8") == 'He said "hello" and it\'s fine\n'
+@pytest.mark.regression
+@pytest.mark.parametrize("name,content", [
+    ("quotes.txt", "He said “hello” and it’s fine\n"),
+    ("path.txt", "C:\\new\\table\\readme.md"),
+    ("printf.sh", 'printf "a\\nb"'),
+    ("typography.md", "“curly” ‘single’ — em – en … ellipsis\n"),
+    ("string.js", 'const s = "“hi” — there…";\n'),
+    ("Makefile", "“x”\\n"),
+    ("valid.json", '{"msg": "“hi” — there", "text": "line1\\nline2"}\n'),
+    ("valid.py", 's = "“hi” — there"\n'),
+])
+async def test_write_keeps_text_as_sent(tmp_path, name, content):
+    # REGRESSION: generic-text autofix had no parser, so it split one-liners at a
+    # literal \n and rewrote typographic punctuation, which turned valid JS invalid
+    # and made curly quotes unwritable. Valid content now lands as sent. (2026-11-04)
+    p = tmp_path / name
+    r = await fsmod.fs(action="write", path=str(p), content=content)
+    assert r["success"] is True
+    assert "autofix_applied" not in r
+    assert p.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.parametrize("name,content,expected", [
+    ("broken.py", "print(“hi”)\n", b'print("hi")\n'),
+    ("broken.json", "{“a”: 1}\n", b'{"a": 1}\n'),
+])
+async def test_autofix_repairs_what_does_not_parse(tmp_path, name, content, expected):
+    p = tmp_path / name
+    r = await fsmod.fs(action="write", path=str(p), content=content)
+    assert r["success"] is True
+    assert "autofix_applied" in r
+    assert p.read_bytes() == expected
+
+
+async def test_broken_python_is_rejected_and_broken_json_written_as_given(tmp_path):
+    py = tmp_path / "bad.py"
+    r = await fsmod.fs(action="write", path=str(py), content="def (:\n")
+    assert r["success"] is False
+    assert not py.exists()
+    js = tmp_path / "bad.json"
+    r = await fsmod.fs(action="write", path=str(js), content="{nope\n")
+    assert r["success"] is True
+    assert js.read_bytes() == b"{nope\n"
 
 
 @pytest.mark.regression
@@ -677,3 +732,180 @@ async def test_chunked_read_streams_not_whole_file(tmp_path):
     assert r["total_lines"] == 20_000
     assert r["offset"] == 10_000
     assert r["has_more"] is True
+
+
+# ------------------------------- byte fidelity -------------------------------
+# REGRESSION for this whole section: text-mode I/O turned every write and edit on
+# Windows into CRLF (a one-word edit flipped a whole LF file, and the diff hid it),
+# CRLF in new_text became CR CR LF, appends left mixed endings, and UTF-16/Latin-1
+# files read as mojibake or refused edits. Files are now handled as bytes. (2026-11-04)
+
+UTF16_BOM = b"\xff\xfe"
+
+
+def _utf16(text):
+    return UTF16_BOM + text.encode("utf-16-le")
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("name,content,expected", [
+    ("lf.sh", "#!/bin/bash\necho hi\n", b"#!/bin/bash\necho hi\n"),
+    ("crlf.txt", "a\r\nb\r\n", b"a\r\nb\r\n"),
+    ("none.txt", "no newline", b"no newline"),
+    ("a.bat", "@echo off\necho hi\n", b"@echo off\r\necho hi\r\n"),
+    ("a.cmd", "@echo off\r\n", b"@echo off\r\n"),
+])
+async def test_new_file_bytes(tmp_path, name, content, expected):
+    p = tmp_path / name
+    r = await fsmod.fs(action="write", path=str(p), content=content)
+    assert r["success"] is True
+    assert p.read_bytes() == expected
+    assert r["size"] == len(expected)
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("existing,content,expected", [
+    (b"old\nfile\n", "new\ntext\n", b"new\ntext\n"),
+    (b"old\r\nfile\r\n", "new\ntext\n", b"new\r\ntext\r\n"),
+    (b"old\r\nfile\r\n", "new\r\ntext\r\n", b"new\r\ntext\r\n"),
+    (_utf16("old\r\n"), "日本\n", _utf16("日本\r\n")),
+    (b"\xef\xbb\xbfold\n", "new\n", b"\xef\xbb\xbfnew\n"),
+    ("café\n".encode("latin-1"), "thé\n", "thé\n".encode("latin-1")),
+])
+async def test_overwrite_keeps_line_endings_and_encoding(tmp_path, existing, content, expected):
+    p = tmp_path / "a.txt"
+    p.write_bytes(existing)
+    r = await fsmod.fs(action="write", path=str(p), content=content)
+    assert r["success"] is True
+    assert p.read_bytes() == expected
+
+
+@pytest.mark.regression
+async def test_overwrite_upgrades_latin1_that_cannot_fit(tmp_path):
+    p = tmp_path / "a.txt"
+    p.write_bytes("café\n".encode("latin-1"))
+    r = await fsmod.fs(action="write", path=str(p), content="日本\n")
+    assert r["success"] is True
+    assert "encoding_changed" in r
+    assert p.read_bytes() == "日本\n".encode("utf-8")
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("existing,content,expected", [
+    (b"one\ntwo\n", "three\n", b"one\ntwo\nthree\n"),
+    (b"one\r\n", "two\n", b"one\r\ntwo\r\n"),
+    (_utf16("one\r\n"), "two\n", _utf16("one\r\ntwo\r\n")),
+])
+async def test_append_matches_the_file(tmp_path, existing, content, expected):
+    p = tmp_path / "a.txt"
+    p.write_bytes(existing)
+    r = await fsmod.fs(action="write", path=str(p), content=content, mode="append")
+    assert r["success"] is True
+    assert p.read_bytes() == expected
+
+
+@pytest.mark.regression
+async def test_append_refuses_what_latin1_cannot_hold(tmp_path):
+    p = tmp_path / "a.txt"
+    original = "café\n".encode("latin-1")
+    p.write_bytes(original)
+    r = await fsmod.fs(action="write", path=str(p), content="日本\n", mode="append")
+    assert r["success"] is False
+    assert p.read_bytes() == original
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("existing,kwargs,expected", [
+    (b"one\nthree\n", {"content": "two", "mode": "insert", "offset": 2}, b"one\ntwo\nthree\n"),
+    (b"one\r\nthree\r\n", {"content": "two\n", "mode": "insert", "offset": 2}, b"one\r\ntwo\r\nthree\r\n"),
+    (b"one\r\nx\r\nthree\r\n", {"content": "two\n", "mode": "replace_lines", "offset": 2, "limit": 1}, b"one\r\ntwo\r\nthree\r\n"),
+    (b"one\ntwo", {"content": "three\n", "mode": "insert", "offset": 3}, b"one\ntwo\nthree\n"),
+    (b"a\x0cb\nc\n", {"content": "new\n", "mode": "insert", "offset": 2}, b"a\x0cb\nnew\nc\n"),
+    (_utf16("one\r\ntwo\r\n"), {"content": "mid\n", "mode": "insert", "offset": 2}, _utf16("one\r\nmid\r\ntwo\r\n")),
+])
+async def test_line_modes_keep_bytes(tmp_path, existing, kwargs, expected):
+    p = tmp_path / "a.txt"
+    p.write_bytes(existing)
+    r = await fsmod.fs(action="write", path=str(p), **kwargs)
+    assert r["success"] is True
+    assert p.read_bytes() == expected
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("existing,old,new,expected", [
+    (b"alpha\nbeta\ngamma\n", "alpha", "ALPHA", b"ALPHA\nbeta\ngamma\n"),
+    (b"alpha\r\nbeta\r\n", "alpha", "ALPHA", b"ALPHA\r\nbeta\r\n"),
+    (b"alpha\r\nbeta\ngamma\r\n", "beta", "BETA", b"alpha\r\nBETA\ngamma\r\n"),
+    (b"one\r\ntwo\r\nthree\r\n", "one\ntwo\n", "1\n2\n", b"1\r\n2\r\nthree\r\n"),
+    (b"one\ntwo\n", "one\r\ntwo", "1\r\n2", b"1\n2\n"),
+    (b"x\r\ny\r\n", "x", "a\nb", b"a\r\nb\r\ny\r\n"),
+    (b"foo\r\nbar\r\n", "bar", "x\r\ny", b"foo\r\nx\r\ny\r\n"),
+    (b"alpha\nbeta", "alpha", "ALPHA", b"ALPHA\nbeta"),
+    (b"a.c abc\n", "a.c", r"\1 \g<0> $1", b"\\1 \\g<0> $1 abc\n"),
+    (b"\xef\xbb\xbfalpha\n", "alpha", "ALPHA", b"\xef\xbb\xbfALPHA\n"),
+    (_utf16("alpha\r\nbeta\r\n"), "beta", "日本", _utf16("alpha\r\n日本\r\n")),
+    ("café alpha\nbeta\n".encode("latin-1"), "beta", "BETA", "café alpha\nBETA\n".encode("latin-1")),
+])
+async def test_edit_changes_only_the_match(tmp_path, existing, old, new, expected):
+    p = tmp_path / "a.txt"
+    p.write_bytes(existing)
+    r = await fsmod.fs(action="edit", path=str(p), edits=[{"old_text": old, "new_text": new}])
+    assert r["success"] is True, r
+    assert p.read_bytes() == expected
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("original,old,new", [
+    ("café\n".encode("latin-1"), "caf", "日本"),
+    (b"abc\x00def\n", "abc", "x"),
+])
+async def test_edit_refuses_what_it_cannot_round_trip(tmp_path, original, old, new):
+    p = tmp_path / "a.bin"
+    p.write_bytes(original)
+    r = await fsmod.fs(action="edit", path=str(p), edits=[{"old_text": old, "new_text": new}])
+    assert r["success"] is False
+    assert p.read_bytes() == original
+
+
+@pytest.mark.regression
+async def test_edit_diff_has_no_carriage_return_noise(tmp_path):
+    p = tmp_path / "a.txt"
+    p.write_bytes(b"alpha\r\nbeta\r\n")
+    r = await fsmod.fs(action="edit", path=str(p), edits=[{"old_text": "alpha", "new_text": "ALPHA"}])
+    assert "\r" not in r["diff"]
+    assert "-alpha\n+ALPHA\n" in r["diff"]
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("data,content,encoding,line_endings", [
+    (_utf16("alpha\r\nbeta\r\n"), "alpha\nbeta\n", "utf-16-le", "crlf"),
+    ("café\n".encode("latin-1"), "café\n", "latin-1", None),
+    (b"a\r\nb\n", "a\nb\n", None, "mixed"),
+    (b"a\nb\n", "a\nb\n", None, None),
+])
+async def test_read_decodes_and_reports(tmp_path, data, content, encoding, line_endings):
+    p = tmp_path / "a.txt"
+    p.write_bytes(data)
+    r = await fsmod.fs(action="read", path=str(p))
+    assert r["content"] == content
+    assert r.get("encoding") == encoding
+    assert r.get("line_endings") == line_endings
+
+
+@pytest.mark.regression
+async def test_head_and_tail_read_utf16(tmp_path):
+    p = tmp_path / "a.txt"
+    p.write_bytes(_utf16("one\r\ntwo\r\nthree\r\n"))
+    assert (await fsmod.fs(action="head", path=str(p), lines=1))["content"] == "one\n"
+    assert (await fsmod.fs(action="tail", path=str(p), lines=1))["content"] == "three\n"
+
+
+@pytest.mark.regression
+async def test_diff_flags_line_endings_only_change(tmp_path):
+    a = tmp_path / "a.txt"
+    b = tmp_path / "b.txt"
+    a.write_bytes(b"x\ny\n")
+    b.write_bytes(b"x\r\ny\r\n")
+    r = await fsmod.fs(action="diff", path_a=str(a), path_b=str(b))
+    assert r["changed"] is False
+    assert "line endings" in r["note"]

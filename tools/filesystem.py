@@ -3,6 +3,8 @@
 
 import shutil
 import asyncio
+import codecs
+import io
 import os
 import json
 import re
@@ -13,7 +15,7 @@ import hashlib
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 # =====================================================================================
 # AUDIT LOGGING SYSTEM
@@ -128,7 +130,7 @@ def _log_destructive_op(action: str, path: str, before_content: Optional[str] = 
         
         # Write before-state content
         content_to_write = before_content if before_content is not None else "[No previous content - new file]"
-        with open(audit_file, "w", encoding="utf-8") as f:
+        with open(audit_file, "w", encoding="utf-8", newline="") as f:
             f.write(f"# AUDIT: {action.upper()} operation on {path}\n")
             f.write(f"# Timestamp: {datetime.now().isoformat()}\n")
             f.write(f"# Original path: {path}\n")
@@ -169,10 +171,8 @@ import ast
 
 # File extensions that get Python-specific autofixing
 CODE_EXTENSIONS = {'.py', '.pyw'}
-# Extensions that get general text normalization
-TEXT_EXTENSIONS = {'.py', '.pyw', '.js', '.ts', '.jsx', '.tsx', '.json', '.yaml', '.yml',
-                   '.md', '.txt', '.html', '.css', '.scss', '.xml', '.toml', '.ini', '.cfg',
-                   '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd'}
+# cmd.exe misparses labels and blocks in batch files with bare LF line endings.
+CRLF_EXTENSIONS = {'.bat', '.cmd'}
 
 
 def _normalize_escaped_newlines(content: str) -> str:
@@ -241,14 +241,12 @@ def _validate_python_syntax(content: str) -> tuple:
 
 def _autofix_content(content: str, path: str, validate: bool = True) -> tuple:
     """
-    Apply autofixes to content based on file type.
+    Repair content only where a parser can prove the repair was right.
 
-    Repair-only-if-broken: for parseable formats (.py, .json) content that
-    already parses is never modified, and a repair is only kept if it makes
-    the content parse. Generic text gets the escaped-newline fix only when
-    the content is a single-line blob - real
-    multi-line files containing literal \\n (shell printf, regex, JSON-in-md)
-    must not be touched.
+    For .py and .json, content that already parses is never modified, and a
+    repair is only kept if it makes the content parse. Every other file type
+    is written as given: with no parser there's no telling a mistake from
+    intended text (curly quotes in a JS string, \\n in a Windows path).
 
     validate=False (chunked write modes): fragments aren't standalone-valid,
     so skip syntax rejection and parse-gated repairs; caller validates the
@@ -281,16 +279,17 @@ def _autofix_content(content: str, path: str, validate: bool = True) -> tuple:
         return content, warnings, None
 
     if ext in CODE_EXTENSIONS:
-        original = content
-        content = _strip_code_fences(content)
-        if content != original:
-            warnings.append("Stripped code fences")
+        if validate:
+            original = content
+            content = _strip_code_fences(content)
+            if content != original:
+                warnings.append("Stripped code fences")
 
         # No JSON-boolean coercion for .py files: it corrupts embedded JS/JSON
         # true/false/null literals sitting inside Python strings.
 
         is_valid, error = _validate_python_syntax(content)
-        if not is_valid:
+        if validate and not is_valid:
             # Parse-gated repairs: curly quotes as delimiters, and \n-blob
             # newlines (only when there are no real newlines to begin with).
             candidates = [(_normalize_unicode_quotes(content), "Normalized Unicode quotes")]
@@ -309,20 +308,134 @@ def _autofix_content(content: str, path: str, validate: bool = True) -> tuple:
             return content, warnings, error
         return content, warnings, None
 
-    # Generic text files (and extensionless)
-    if ext in TEXT_EXTENSIONS or not ext:
-        original = content
-        if "\n" not in content:
-            content = _normalize_escaped_newlines(content)
-            if content != original:
-                warnings.append("Fixed escaped newlines")
-                original = content
-
-        content = _normalize_unicode_quotes(content)
-        if content != original:
-            warnings.append("Normalized Unicode quotes")
-
     return content, warnings, None
+
+
+# =====================================================================================
+# TEXT I/O THAT KEEPS LINE ENDINGS AND ENCODING
+# =====================================================================================
+
+# Order matters: the UTF-32 LE BOM starts with the UTF-16 LE one.
+_BOMS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF32_LE, "utf-32-le"),
+    (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
+# For text-mode reads, which should consume the BOM rather than show it as a character.
+_BOM_READ_CODECS = {
+    "utf-8": "utf-8-sig",
+    "utf-16-le": "utf-16",
+    "utf-16-be": "utf-16",
+    "utf-32-le": "utf-32",
+    "utf-32-be": "utf-32",
+}
+_PROFILE_SAMPLE_BYTES = 64 * 1024
+
+
+def _detect_bom(data: bytes) -> Tuple[Optional[str], bytes]:
+    for bom, encoding in _BOMS:
+        if data.startswith(bom):
+            return encoding, bom
+    return None, b""
+
+
+def _looks_binary(data: bytes) -> bool:
+    """Same test git uses: text has no NUL bytes. BOM-marked UTF-16/32 text is ruled out first."""
+    return _detect_bom(data)[0] is None and b"\0" in data[:8192]
+
+
+def _decode_file_bytes(data: bytes) -> Tuple[str, str, bytes]:
+    """Return (text, encoding, bom) with line endings exactly as they are on disk."""
+    encoding, bom = _detect_bom(data)
+    if encoding:
+        return data[len(bom):].decode(encoding), encoding, bom
+    try:
+        return data.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        # latin-1 maps every byte, so an unknown 8-bit encoding still round-trips exactly.
+        return data.decode("latin-1"), "latin-1", b""
+
+
+def _encode_for_file(text: str, encoding: str, full: Path) -> bytes:
+    try:
+        return text.encode(encoding)
+    except UnicodeEncodeError as e:
+        raise ValueError(
+            f"{full.name} is {encoding}, which can't hold {e.object[e.start:e.end]!r}. Nothing was written."
+        ) from e
+
+
+def _line_ending_name(crlf: int, lf: int) -> Optional[str]:
+    if crlf and lf:
+        return "mixed"
+    if crlf:
+        return "crlf"
+    return "lf" if lf else None
+
+
+def _dominant_eol(text: str) -> Optional[str]:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    if not crlf and not lf:
+        return None
+    return "\r\n" if crlf > lf else "\n"
+
+
+def _default_eol(full: Path) -> Optional[str]:
+    """Line ending for a file with none to match. None means keep what the caller sent."""
+    return "\r\n" if full.suffix.lower() in CRLF_EXTENSIONS else None
+
+
+def _to_eol(text: str, eol: str) -> str:
+    return text.replace("\r\n", "\n").replace("\n", eol)
+
+
+def _split_lines(text: str) -> List[str]:
+    """Split on line breaks only, matching read_file's numbering. str.splitlines also breaks on form feeds and more."""
+    return list(io.StringIO(text, newline=""))
+
+
+def _file_profile(full: Path) -> Tuple[str, bytes, Optional[str]]:
+    """Sample an existing file for its (encoding, bom, dominant line ending)."""
+    with open(full, "rb") as f:
+        data = f.read(_PROFILE_SAMPLE_BYTES)
+    if _looks_binary(data):
+        return "utf-8", b"", None
+    encoding, bom = _detect_bom(data)
+    if encoding is None:
+        try:
+            codecs.getincrementaldecoder("utf-8")().decode(data, final=False)
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            encoding = "latin-1"
+    return encoding, bom, _dominant_eol(data[len(bom):].decode(encoding, errors="replace"))
+
+
+def _text_read_codec(full: Path) -> str:
+    with open(full, "rb") as f:
+        encoding, _ = _detect_bom(f.read(4))
+    return _BOM_READ_CODECS.get(encoding, "utf-8")
+
+
+def _atomic_write_bytes(full: Path, data: bytes) -> None:
+    """Write to a temp file, fsync, then replace, so a crash can't leave a half-written file."""
+    fd, tmp_path = tempfile.mkstemp(dir=str(full.parent), prefix=full.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if full.exists():
+            shutil.copymode(str(full), tmp_path)
+        os.replace(tmp_path, str(full))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # =====================================================================================
@@ -395,36 +508,42 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
         internal_offset = max(0, offset - 1) if offset > 0 else 0
         chunked = internal_offset > 0 or limit > 0
 
-        def _read(encoding):
-            if not chunked:
-                # Full read: the caller wants everything anyway, and it's
-                # already bounded by the MAX_READ_BYTES check above - nothing
-                # to gain from streaming here.
-                with open(full, "r", encoding=encoding) as f:
-                    lines = f.readlines()
-                return lines, len(lines)
+        with open(full, "rb") as f:
+            head = f.read(8192)
+        if _looks_binary(head):
+            error = f"[Binary file: {size:,} bytes - cannot display as text]"
+            return {"success": True, "path": str(full), "content": error, "size": size, "binary": True}
+        bom_encoding, _ = _detect_bom(head)
 
-            # Chunked read: stream instead of materializing the whole file, so
-            # memory use stays O(limit) rather than O(file size) - the entire
-            # point of offset/limit chunking on a file too big to read whole.
+        def _read(encoding):
+            # Stream so chunked reads stay O(limit) in memory on files too big to read whole.
+            # newline="" keeps \r\n visible long enough to count before every line break is shown as \n.
             selected = []
-            total = 0
+            total = crlf = lf = 0
             end = None if limit == 0 else internal_offset + limit
-            with open(full, "r", encoding=encoding) as f:
+            with open(full, "r", encoding=encoding, newline="") as f:
                 for i, line in enumerate(f):
                     total += 1
+                    if line.endswith("\r\n"):
+                        crlf += 1
+                    elif line.endswith("\n"):
+                        lf += 1
                     if i >= internal_offset and (end is None or i < end):
-                        selected.append(line)
-            return selected, total
+                        selected.append(line.replace("\r\n", "\n").replace("\r", "\n"))
+            return selected, total, _line_ending_name(crlf, lf)
 
+        encoding_name = bom_encoding or "utf-8"
         try:
-            lines, total_lines = await asyncio.to_thread(_read, "utf-8")
+            lines, total_lines, line_endings = await asyncio.to_thread(_read, _BOM_READ_CODECS.get(bom_encoding, "utf-8"))
         except UnicodeDecodeError:
-            try:
-                lines, total_lines = await asyncio.to_thread(_read, "latin-1")
-            except Exception:
-                error = f"[Binary file: {size:,} bytes - cannot display as text]"
-                return {"success": True, "path": str(full), "content": error, "size": size, "binary": True}
+            encoding_name = "latin-1"
+            lines, total_lines, line_endings = await asyncio.to_thread(_read, "latin-1")
+
+        file_format = {}
+        if encoding_name != "utf-8":
+            file_format["encoding"] = encoding_name
+        if line_endings in ("crlf", "mixed"):
+            file_format["line_endings"] = line_endings
 
         if chunked:
             start = min(internal_offset, total_lines)
@@ -440,7 +559,8 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
                 "total_lines": total_lines,
                 "offset": start + 1,  # Return 1-based offset
                 "lines_returned": len(lines),
-                "has_more": has_more
+                "has_more": has_more,
+                **file_format,
             }
         else:
             # Full file read
@@ -450,7 +570,8 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
                 "path": str(full),
                 "content": content,
                 "size": size,
-                "total_lines": total_lines
+                "total_lines": total_lines,
+                **file_format,
             }
 
     except Exception as e:
@@ -529,32 +650,31 @@ async def write_file(
             dirpath.mkdir(parents=True, exist_ok=True)
 
             if mode == "overwrite":
-                # Atomic overwrite: write to temp file, fsync, then replace
-                fd, tmp_path = tempfile.mkstemp(
-                    dir=str(full.parent),
-                    prefix=full.name,
-                    suffix=".tmp"
-                )
+                result = {"mode": "overwrite"}
+                encoding, bom, eol = "utf-8", b"", _default_eol(full)
+                if full.is_file():
+                    encoding, bom, existing_eol = _file_profile(full)
+                    eol = existing_eol or eol
+                text = _to_eol(fixed_content, eol) if eol else fixed_content
                 try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        f.write(fixed_content)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    # On Windows, can't replace if dest exists - must delete first
-                    os.replace(tmp_path, str(full))
-                except Exception:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-                    raise
-                return {"mode": "overwrite"}
+                    data = bom + text.encode(encoding)
+                except UnicodeEncodeError:
+                    # Nothing of the old file survives an overwrite, so changing encoding loses nothing.
+                    data = text.encode("utf-8")
+                    result["encoding_changed"] = f"{encoding} can't hold this content, so the file is now utf-8"
+                _atomic_write_bytes(full, data)
+                result["size"] = len(data)
+                return result
 
             elif mode == "append":
-                # Append to end of file
-                with open(full, "a", encoding="utf-8") as f:
-                    f.write(fixed_content)
-                result = {"mode": "append"}
+                encoding, eol = "utf-8", _default_eol(full)
+                if full.is_file():
+                    encoding, _, existing_eol = _file_profile(full)
+                    eol = existing_eol or eol
+                data = _encode_for_file(_to_eol(fixed_content, eol) if eol else fixed_content, encoding, full)
+                with open(full, "ab") as f:
+                    f.write(data)
+                result = {"mode": "append", "size": len(data)}
                 if full.suffix.lower() in CODE_EXTENSIONS:
                     try:
                         merged_ok, merged_err = _validate_python_syntax(
@@ -568,33 +688,43 @@ async def write_file(
 
             elif mode in ("insert", "replace_lines"):
                 # Line-based operations
-                existing_lines = []
+                text, encoding, bom = "", "utf-8", b""
                 if full.exists():
-                    with open(full, "r", encoding="utf-8") as f:
-                        existing_lines = f.readlines()
+                    existing = full.read_bytes()
+                    if _looks_binary(existing):
+                        raise ValueError(f"{full.name} looks binary, so line edits were refused.")
+                    text, encoding, bom = _decode_file_bytes(existing)
+                existing_lines = _split_lines(text)
+                eol = _dominant_eol(text) or _default_eol(full) or "\n"
 
                 # Convert 1-based offset to 0-based internal index
                 internal_offset = max(0, offset - 1) if offset > 0 else 0
 
-                # Ensure content ends with newline for line-based ops
-                content_lines = fixed_content.splitlines(keepends=True)
-                if content_lines and not content_lines[-1].endswith(chr(10)):
-                    content_lines[-1] += chr(10)
+                # Ensure content ends with a line break for line-based ops
+                content_lines = _split_lines(_to_eol(fixed_content, eol))
+                if content_lines and not content_lines[-1].endswith(("\n", "\r")):
+                    content_lines[-1] += eol
+
+                # A last line with no line break would otherwise merge into what follows it.
+                before = existing_lines[:internal_offset]
+                if before and content_lines and not before[-1].endswith(("\n", "\r")):
+                    before[-1] += eol
 
                 if mode == "insert":
                     # Insert at offset, pushing existing lines down
-                    new_lines = existing_lines[:internal_offset] + content_lines + existing_lines[internal_offset:]
+                    new_lines = before + content_lines + existing_lines[internal_offset:]
                 else:  # replace_lines
                     # limit > 0 is enforced by the caller guard above, before
                     # any audit log fires.
                     end_idx = internal_offset + limit
-                    new_lines = existing_lines[:internal_offset] + content_lines + existing_lines[end_idx:]
+                    new_lines = before + content_lines + existing_lines[end_idx:]
 
-                with open(full, "w", encoding="utf-8") as f:
-                    f.writelines(new_lines)
+                data = bom + _encode_for_file("".join(new_lines), encoding, full)
+                _atomic_write_bytes(full, data)
 
                 result = {
                     "mode": mode,
+                    "size": len(data),
                     "offset": offset,  # Return user's 1-based offset
                     "lines_affected": limit if mode == "replace_lines" else 0,
                     "lines_written": len(content_lines),
@@ -914,16 +1044,16 @@ async def edit_file(
     path: str,
     edits: List[Dict[str, str]],
     dry_run: bool = False,
-    preserve_indentation: bool = True
 ) -> Dict[str, Any]:
     """
-    Edit a file using pattern-based text replacement.
+    Edit a file by exact text replacement, keeping its line endings and encoding.
 
     Args:
         path: File path
-        edits: List of {"old_text": str, "new_text": str} replacements
+        edits: List of {"old_text": str, "new_text": str, "replace_all": bool} replacements.
+            old_text must match exactly once unless replace_all is set, and a line break
+            in it matches either LF or CRLF. The batch is all-or-nothing.
         dry_run: If True, return diff without writing
-        preserve_indentation: Apply old_text indentation to new_text
 
     Returns:
         success, diff, match_results, edits_applied, edits_failed
@@ -933,9 +1063,12 @@ async def edit_file(
         if not full.is_file():
             return {"success": False, "error": f"File not found: {full}"}
 
-        with open(full, "r", encoding="utf-8") as f:
-            original = f.read()
-        
+        data = full.read_bytes()
+        if _looks_binary(data):
+            return {"success": False, "error": f"{full.name} looks binary, so it can't be edited as text."}
+        original, encoding, bom = _decode_file_bytes(data)
+        file_eol = _dominant_eol(original) or _default_eol(full) or "\n"
+
         # Audit logging - log before-state (only for actual edits, not dry_run)
         if not dry_run:
             _log_destructive_op("edit", str(full), original)
@@ -946,8 +1079,8 @@ async def edit_file(
         edits_failed = 0
 
         for i, edit in enumerate(edits):
-            old_text = edit.get("old_text", "")
-            new_text = edit.get("new_text", "")
+            old_text = edit.get("old_text", "").replace("\r\n", "\n")
+            new_text = edit.get("new_text", "").replace("\r\n", "\n")
 
             if not old_text:
                 match_results.append({"edit_index": i, "status": "failed", "reason": "empty old_text"})
@@ -958,34 +1091,32 @@ async def edit_file(
                 match_results.append({"edit_index": i, "status": "skipped", "reason": "no change needed"})
                 continue
 
-            if old_text in current:
-                # Apply indentation preservation
-                final_new = new_text
-                if preserve_indentation:
-                    old_lines = old_text.split("\n")
-                    new_lines = new_text.split("\n")
-                    if old_lines and new_lines:
-                        old_indent = ""
-                        for c in old_lines[0]:
-                            if c in " \t":
-                                old_indent += c
-                            else:
-                                break
-                        new_indent = ""
-                        for c in new_lines[0]:
-                            if c in " \t":
-                                new_indent += c
-                            else:
-                                break
-                        if old_indent and not new_indent:
-                            final_new = "\n".join(old_indent + line if line.strip() else "" for line in new_lines)
+            # A line break in old_text matches either ending, so callers don't need to know the file's.
+            pattern = re.compile(r"\r?\n".join(re.escape(part) for part in old_text.split("\n")))
+            matches = list(pattern.finditer(current))
 
-                pos = current.find(old_text)
-                line_num = current[:pos].count("\n") + 1
-                current = current.replace(old_text, final_new, 1)
-                match_results.append({"edit_index": i, "status": "applied", "line": line_num})
+            if len(matches) > 1 and not edit.get("replace_all"):
+                lines = [current[:m.start()].count("\n") + 1 for m in matches[:10]]
+                match_results.append({
+                    "edit_index": i,
+                    "status": "failed",
+                    "reason": f"old_text matches {len(matches)} times (lines {lines}). Add surrounding context, or set replace_all.",
+                })
+                edits_failed += 1
+            elif matches:
+                def _with_matching_eol(match):
+                    matched = match.group(0)
+                    eol = "\r\n" if "\r\n" in matched else "\n" if "\n" in matched else file_eol
+                    return new_text.replace("\n", eol)
+
+                line_num = current[:matches[0].start()].count("\n") + 1
+                current = pattern.sub(_with_matching_eol, current)
+                match_result = {"edit_index": i, "status": "applied", "line": line_num}
+                if len(matches) > 1:
+                    match_result["replacements"] = len(matches)
+                match_results.append(match_result)
                 edits_applied += 1
-            elif len(new_text) >= 30 and new_text in current:
+            elif len(new_text) >= 30 and new_text in current.replace("\r\n", "\n"):
                 # "Already applied" heuristic: only trust it for substantial
                 # snippets. Short new_text (a docstring, a closing brace) is
                 # almost always coincidentally present, masking a real
@@ -998,27 +1129,17 @@ async def edit_file(
         changes_made = current != original
         diff = ""
         if changes_made:
+            # Line endings are preserved by construction, so show changes without \r noise on every line.
             diff = "".join(difflib.unified_diff(
-                original.splitlines(keepends=True),
-                current.splitlines(keepends=True),
+                _split_lines(original.replace("\r\n", "\n")),
+                _split_lines(current.replace("\r\n", "\n")),
                 fromfile=f"a/{full.name}",
                 tofile=f"b/{full.name}"
             ))
 
         wrote = False
         if not dry_run and changes_made and edits_failed == 0:
-            # Atomic write
-            fd, temp = tempfile.mkstemp(dir=str(full.parent), suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(current)
-                os.replace(temp, str(full))
-            except Exception:
-                try:
-                    os.unlink(temp)
-                except OSError:
-                    pass
-                raise
+            _atomic_write_bytes(full, bom + _encode_for_file(current, encoding, full))
             wrote = True
 
         result = {
@@ -1032,6 +1153,12 @@ async def edit_file(
             "edits_applied": edits_applied,
             "edits_failed": edits_failed,
         }
+        if encoding != "utf-8":
+            result["encoding"] = encoding
+        crlf_count = original.count("\r\n")
+        line_endings = _line_ending_name(crlf_count, original.count("\n") - crlf_count)
+        if line_endings in ("crlf", "mixed"):
+            result["line_endings"] = line_endings
         if edits_failed > 0:
             # Atomic rollback: nothing hit disk. Scrub the applied-looking
             # signals so the report matches disk truth; keep failure reasons.
@@ -1277,6 +1404,12 @@ async def stat_file(path: str) -> Dict[str, Any]:
 # DIFF OPERATION (compare files or content)
 # =====================================================================================
 
+def _read_for_diff(full: Path) -> Tuple[bytes, str]:
+    data = full.read_bytes()
+    text, _, _ = _decode_file_bytes(data)
+    return data, text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 async def diff_content(
     path_a: str = "",
     path_b: str = "",
@@ -1287,11 +1420,12 @@ async def diff_content(
 ) -> Dict[str, Any]:
     """Compare two files or two strings and return a diff."""
     try:
+        bytes_a = bytes_b = None
         if path_a:
             full_a = _resolve_path(path_a)
             if not full_a.is_file():
                 return {"success": False, "error": f"File not found: {path_a}"}
-            text_a = full_a.read_text(encoding="utf-8", errors="replace")
+            bytes_a, text_a = _read_for_diff(full_a)
             label_a = path_a
         else:
             text_a = content_a or ""
@@ -1301,7 +1435,7 @@ async def diff_content(
             full_b = _resolve_path(path_b)
             if not full_b.is_file():
                 return {"success": False, "error": f"File not found: {path_b}"}
-            text_b = full_b.read_text(encoding="utf-8", errors="replace")
+            bytes_b, text_b = _read_for_diff(full_b)
             label_b = path_b
         else:
             text_b = content_b or ""
@@ -1321,7 +1455,10 @@ async def diff_content(
         added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
         removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
 
-        return {"success": True, "diff_text": diff_text, "added_lines": added, "removed_lines": removed, "changed": added > 0 or removed > 0, "format": output_format}
+        result = {"success": True, "diff_text": diff_text, "added_lines": added, "removed_lines": removed, "changed": added > 0 or removed > 0, "format": output_format}
+        if not result["changed"] and bytes_a is not None and bytes_b is not None and bytes_a != bytes_b:
+            result["note"] = "Text is identical, but the files differ in line endings or encoding."
+        return result
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -1405,7 +1542,7 @@ async def head_file(path: str, lines: int = 10) -> Dict[str, Any]:
             return selected, total
 
         try:
-            selected, total_lines = await asyncio.to_thread(_read, "utf-8")
+            selected, total_lines = await asyncio.to_thread(_read, _text_read_codec(full))
         except UnicodeDecodeError:
             selected, total_lines = await asyncio.to_thread(_read, "latin-1")
 
@@ -1438,7 +1575,7 @@ async def tail_file(path: str, lines: int = 10) -> Dict[str, Any]:
             return list(buf), total
 
         try:
-            selected, total_lines = await asyncio.to_thread(_read, "utf-8")
+            selected, total_lines = await asyncio.to_thread(_read, _text_read_codec(full))
         except UnicodeDecodeError:
             selected, total_lines = await asyncio.to_thread(_read, "latin-1")
 
@@ -1597,8 +1734,7 @@ async def fs(
         if not edits:
             return {"success": False, "error": "edits list required for edit action"}
         dry_run = kwargs.get("dry_run", False)
-        preserve_indentation = kwargs.get("preserve_indentation", True)
-        return await edit_file(path, edits, dry_run=dry_run, preserve_indentation=preserve_indentation)
+        return await edit_file(path, edits, dry_run=dry_run)
 
     elif action == "grep":
         if not pattern:

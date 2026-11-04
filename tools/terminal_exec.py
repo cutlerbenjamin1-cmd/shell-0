@@ -3,7 +3,10 @@ Terminal execution tool - unrestricted shell command execution.
 Simple asyncio subprocess with proper stdin isolation.
 """
 import asyncio
+import math
 import platform
+import re
+import shlex
 import signal
 import subprocess
 import time
@@ -85,7 +88,8 @@ def _prune_old_exec_sessions() -> None:
 
 
 def _log_terminal_exec(command: str, cwd: Optional[str] = None, success: bool = True, 
-                       exit_code: int = 0, output: str = "", error: str = "") -> None:
+                       exit_code: int = 0, output: str = "", error: str = "",
+                       shell: str = "default") -> None:
     """Log terminal command execution to audit."""
     if AUDIT_DISABLED:
         return
@@ -100,6 +104,7 @@ def _log_terminal_exec(command: str, cwd: Optional[str] = None, success: bool = 
             f.write(f"# AUDIT: Terminal execution\n")
             f.write(f"# Timestamp: {datetime.now().isoformat()}\n")
             f.write(f"# CWD: {cwd or 'default'}\n")
+            f.write(f"# Shell: {shell}\n")
             f.write(f"# Success: {success}\n")
             f.write(f"# Exit code: {exit_code}\n")
             if error:
@@ -136,6 +141,9 @@ class BackgroundTask:
     exit_code: Optional[int] = None
     proc: Any = field(default=None, repr=False)
     _collector: Any = field(default=None, repr=False)
+    marker: Optional[str] = None
+    stdin_data: Optional[bytes] = None
+    shell: str = "default"
 
 
 BACKGROUND_TASKS: Dict[str, BackgroundTask] = {}
@@ -187,6 +195,176 @@ async def _kill_proc(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+# ============================================================
+#   WSL ROUTE
+# ============================================================
+
+# Linux enforces the deadline itself, so Windows only steps in if wsl.exe hangs.
+WSL_TIMEOUT_GRACE_SECONDS = 10
+# 124 is `timeout`'s own exit code; 137 means its -k follow-up SIGKILL fired.
+WSL_TIMEOUT_EXIT_CODES = (124, 137)
+# $(cat) takes the script from stdin, then </dev/null keeps children from reading it.
+WSL_WRAPPER = 'exec timeout -k 5 {seconds}s bash -c "$(cat)" {marker} </dev/null'
+_WINDOWS_PATH = re.compile(r"^([A-Za-z]:[\\/]|\\\\)")
+
+
+def _wsl_invocation(command: str, cwd: Optional[str], timeout: float, marker: str) -> tuple:
+    """Build wsl.exe's arguments and script. The script goes over stdin so nothing has to survive shell quoting."""
+    script = command.replace("\r\n", "\n")
+    args: List[str] = []
+    if cwd:
+        if _WINDOWS_PATH.match(cwd):
+            # wsl --cd falls back to / when the directory is missing, so the command would run in the wrong place.
+            if not os.path.isdir(cwd):
+                raise ValueError(f"Working directory not found: {cwd}")
+            args += ["--cd", cwd]
+        else:
+            if cwd == "~":
+                target = '"$HOME"'
+            elif cwd.startswith("~/"):
+                target = '"$HOME"/' + shlex.quote(cwd[2:])
+            else:
+                target = shlex.quote(cwd)
+            script = f"cd -- {target} || exit 1\n{script}"
+    args += ["-e", "bash", "-lc", WSL_WRAPPER.format(seconds=math.ceil(timeout), marker=marker)]
+    return args, script.encode("utf-8")
+
+
+async def _signal_wsl_task(marker: str) -> None:
+    """Signal only this task's processes. Other work shares the WSL VM, so never wsl --terminate or --shutdown."""
+    # The bracket keeps the pattern from matching a command line that merely contains the pattern text.
+    pattern = f"[{marker[0]}]{marker[1:]}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "wsl.exe", "-e", "pkill", "-TERM", "-f", pattern,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=10)
+    except Exception:
+        pass
+
+
+async def _stop_proc(proc: asyncio.subprocess.Process, marker: Optional[str] = None) -> None:
+    """Stop a process. WSL tasks get their marker signalled and only the wsl.exe client killed, with no taskkill /T."""
+    if marker is None:
+        await _kill_proc(proc)
+        return
+    await _signal_wsl_task(marker)
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _wsl_deadline_hit(marker: Optional[str], exit_code: Optional[int], elapsed: float, timeout: float) -> bool:
+    return marker is not None and exit_code in WSL_TIMEOUT_EXIT_CODES and elapsed >= timeout
+
+
+# ============================================================
+#   SPAWNING AND OUTPUT
+# ============================================================
+
+_oem_codec: Optional[str] = None
+
+
+def _get_oem_codec() -> str:
+    global _oem_codec
+    if _oem_codec is None:
+        try:
+            import ctypes
+            _oem_codec = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+            "".encode(_oem_codec)
+        except Exception:
+            _oem_codec = "cp437"
+    return _oem_codec
+
+
+def _decode_output(data: bytes) -> str:
+    """Decode process output, which on Windows can be UTF-8, the OEM code page, or UTF-16."""
+    if not data:
+        return ""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+
+    # wsl.exe and some Windows tools write UTF-16LE with no BOM, which puts a NUL in nearly every odd position.
+    odd_bytes = data[:1024][1::2]
+    if len(odd_bytes) >= 2 and odd_bytes.count(0) >= len(odd_bytes) * 0.8:
+        return data[:len(data) - len(data) % 2].decode("utf-16-le", errors="replace")
+
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if platform.system() != "Windows":
+        return data.decode("utf-8", errors="replace")
+
+    # Per line, since one stream can mix UTF-8 programs with cmd builtins that write the OEM code page.
+    decoded = []
+    for line in data.split(b"\n"):
+        try:
+            decoded.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            decoded.append(line.decode(_get_oem_codec(), errors="replace"))
+    return "\n".join(decoded)
+
+
+def _build_output(stdout: bytes, stderr: bytes, success: bool) -> str:
+    # Only trailing line breaks go: leading whitespace is the first line's indentation.
+    out = _decode_output(stdout).rstrip("\r\n")
+    err = _decode_output(stderr).rstrip("\r\n")
+    output = out if out.strip() else ""
+    if err.strip():
+        output += ("\n\n[stderr]:\n" if output else "[stderr]:\n") + err
+    return output or f"[Command completed {'successfully' if success else 'with errors'}]"
+
+
+def _child_env() -> Dict[str, str]:
+    """Default children to UTF-8 so what they print survives the trip back."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("WSL_UTF8", "1")
+    return env
+
+
+async def _spawn(command: str, cwd: Optional[str], wsl_args: Optional[List[str]] = None) -> asyncio.subprocess.Process:
+    if wsl_args is not None:
+        return await asyncio.create_subprocess_exec(
+            "wsl.exe", *wsl_args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_child_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    # CRITICAL: stdin=DEVNULL prevents child from inheriting parent's stdin
+    # which is the MCP JSON-RPC channel. Without this, Python subprocesses
+    # hang because they interfere with MCP communication during initialization.
+    if platform.system() == "Windows":
+        return await asyncio.create_subprocess_shell(
+            command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=_child_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    return await asyncio.create_subprocess_shell(
+        command,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        executable="/bin/bash",
+        cwd=cwd,
+        env=_child_env(),
+        start_new_session=True,
+    )
+
+
 def _cap_output(text: str) -> str:
     """Cap output to MAX_BG_OUTPUT_BYTES, keeping the tail."""
     encoded = text.encode("utf-8", errors="replace")
@@ -200,23 +378,17 @@ def _cap_output(text: str) -> str:
 async def _bg_collector(task: BackgroundTask, timeout: float) -> None:
     """Collect output from a background process."""
     try:
-        stdout, stderr = await asyncio.wait_for(task.proc.communicate(), timeout=timeout)
-        stdout_str = stdout.decode("utf-8", errors="replace") if stdout else ""
-        stderr_str = stderr.decode("utf-8", errors="replace") if stderr else ""
+        grace = WSL_TIMEOUT_GRACE_SECONDS if task.marker else 0
+        stdout, stderr = await asyncio.wait_for(task.proc.communicate(task.stdin_data), timeout=timeout + grace)
         task.exit_code = task.proc.returncode
         task.status = "completed" if task.exit_code == 0 else "failed"
-
-        output = ""
-        if stdout_str.strip():
-            output = stdout_str.strip()
-        if stderr_str.strip():
-            output += ("\n\n[stderr]:\n" if output else "[stderr]:\n") + stderr_str.strip()
-        if not output:
-            output = f"[Command {'completed successfully' if task.exit_code == 0 else 'failed'}]"
-        task.output = _cap_output(output)
+        task.output = _cap_output(_build_output(stdout, stderr, task.exit_code == 0))
+        if _wsl_deadline_hit(task.marker, task.exit_code, time.time() - task.start_time, timeout):
+            task.status = "timeout"
+            task.output = f"[Background task timed out after {timeout}s]\n{task.output}"
 
     except asyncio.TimeoutError:
-        await _kill_proc(task.proc)
+        await _stop_proc(task.proc, task.marker)
         await task.proc.wait()
         task.status = "timeout"
         task.exit_code = -1
@@ -231,8 +403,9 @@ async def _bg_collector(task: BackgroundTask, timeout: float) -> None:
     _log_terminal_exec(
         task.command, cwd=task.cwd,
         success=(task.status == "completed"),
-        exit_code=task.exit_code or -1,
+        exit_code=task.exit_code if task.exit_code is not None else -1,
         output=task.output[:2000],
+        shell=task.shell,
     )
 
 
@@ -245,6 +418,7 @@ async def terminal_exec(
     bg_kill: str = "",
     bg_list: bool = False,
     description: str = "",  # ignored, kept for API compat
+    shell: str = "default",
 ) -> Dict:
     """Execute shell commands, with background task management."""
     _bg_cleanup()
@@ -258,39 +432,52 @@ async def terminal_exec(
     
     if not command or not isinstance(command, str):
         return {"success": False, "error": "Command must be a non-empty string."}
-    
+
+    if shell not in ("default", "wsl"):
+        return {"success": False, "error": f"Unknown shell: {shell}. Valid: default, wsl."}
+    is_windows = platform.system() == "Windows"
+    if shell == "wsl" and not is_windows:
+        return {"success": False, "error": "shell='wsl' is only available on Windows."}
+    if shell == "default" and is_windows:
+        command = command.strip("\r\n")
+        if not command:
+            return {"success": False, "error": "Command must be a non-empty string."}
+        # cmd /c stops at the first line break and still exits 0, so the rest would silently never run.
+        if "\n" in command or "\r" in command:
+            return {
+                "success": False,
+                "error": (
+                    "Not run: cmd.exe only executes the first line of a multi-line command. "
+                    "Join commands with &&, use shell='wsl' for bash, python_exec for Python, or a script file."
+                ),
+                "command": command,
+                "cwd": cwd,
+            }
+
     start = time.time()
     # Foreground defaults to 120s; background defaults to the 600s ceiling so
     # long jobs aren't silently killed at the foreground default.
     if timeout is None:
         timeout = 600.0 if run_in_background else 120.0
     timeout = min(max(timeout, 1), 600)
-    
+
+    marker = None
+    wsl_args = None
+    stdin_data = None
+    if shell == "wsl":
+        marker = f"shell0-{uuid.uuid4().hex[:12]}"
+        try:
+            wsl_args, stdin_data = _wsl_invocation(command, cwd, timeout, marker)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "command": command, "cwd": cwd, "shell": shell}
+
     if run_in_background:
         running = sum(1 for t in BACKGROUND_TASKS.values() if t.status == "running")
         if running >= MAX_BACKGROUND_TASKS:
             return {"success": False, "error": f"Max {MAX_BACKGROUND_TASKS} concurrent background tasks."}
         
         try:
-            if platform.system() == "Windows":
-                proc = await asyncio.create_subprocess_shell(
-                    command,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            else:
-                proc = await asyncio.create_subprocess_shell(
-                    command,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    executable="/bin/bash",
-                    cwd=cwd,
-                    start_new_session=True,
-                )
+            proc = await _spawn(command, cwd, wsl_args)
         except Exception as e:
             return {"success": False, "error": f"Failed to spawn background task: {e}"}
         
@@ -298,6 +485,7 @@ async def terminal_exec(
         task = BackgroundTask(
             task_id=task_id, command=command, cwd=cwd,
             status="running", start_time=start, proc=proc,
+            marker=marker, stdin_data=stdin_data, shell=shell,
         )
         task._collector = asyncio.create_task(_bg_collector(task, timeout))
         BACKGROUND_TASKS[task_id] = task
@@ -308,46 +496,26 @@ async def terminal_exec(
             command, cwd=cwd, success=True, exit_code=-1,
             output=f"[Background task {task_id} started, pid={proc.pid}. This entry "
                    "records the launch only; completion/kill is logged separately.]",
+            shell=shell,
         )
         return {
             "success": True, "background": True, "task_id": task_id,
             "command": command, "cwd": cwd, "pid": proc.pid,
-            "message": f"Running in background. Check with terminal_bg_status(task_id='{task_id}').",
+            "shell": shell,
+            "message": f"Running in background. Check with terminal(bg_status='{task_id}').",
         }
     
     try:
-        # CRITICAL: stdin=DEVNULL prevents child from inheriting parent's stdin
-        # which is the MCP JSON-RPC channel. Without this, Python subprocesses
-        # hang because they interfere with MCP communication during initialization.
-        if platform.system() == "Windows":
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        else:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                executable="/bin/bash",
-                cwd=cwd,
-                start_new_session=True,
-            )
-        
+        proc = await _spawn(command, cwd, wsl_args)
+
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            stdout_str = stdout.decode("utf-8", errors="replace") if stdout else ""
-            stderr_str = stderr.decode("utf-8", errors="replace") if stderr else ""
+            grace = WSL_TIMEOUT_GRACE_SECONDS if marker else 0
+            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data), timeout=timeout + grace)
             exit_code = proc.returncode
         except asyncio.TimeoutError:
-            await _kill_proc(proc)
+            await _stop_proc(proc, marker)
             await proc.wait()
-            _log_terminal_exec(command, cwd=cwd, success=False, error=f"Timeout after {timeout}s")
+            _log_terminal_exec(command, cwd=cwd, success=False, error=f"Timeout after {timeout}s", shell=shell)
             return {
                 "success": False,
                 "error": f"Command timed out after {timeout}s",
@@ -358,22 +526,10 @@ async def terminal_exec(
         
         duration = time.time() - start
         success = exit_code == 0
-        
-        # Build output
-        output = ""
-        if stdout_str.strip():
-            output = stdout_str.strip()
-        if stderr_str.strip():
-            if output:
-                output += f"\n\n[stderr]:\n{stderr_str.strip()}"
-            else:
-                output = f"[stderr]:\n{stderr_str.strip()}"
-        
-        if not output:
-            output = f"[Command completed {'successfully' if success else 'with errors'}]"
-        
-        _log_terminal_exec(command, cwd=cwd, success=success, exit_code=exit_code, output=output)
-        return {
+        output = _build_output(stdout, stderr, success)
+        _log_terminal_exec(command, cwd=cwd, success=success, exit_code=exit_code, output=output, shell=shell)
+
+        result = {
             "success": success,
             "command": command,
             "cwd": cwd,
@@ -381,6 +537,11 @@ async def terminal_exec(
             "output": output,
             "duration_seconds": duration,
         }
+        if shell == "wsl":
+            result["shell"] = shell
+        if _wsl_deadline_hit(marker, exit_code, duration, timeout):
+            result["error"] = f"Command timed out after {timeout}s"
+        return result
     
     except Exception as e:
         _log_terminal_exec(command, cwd=cwd, success=False, error=str(e))
@@ -425,7 +586,7 @@ async def _do_bg_kill(task_id: str) -> Dict:
     if task.status != "running":
         return {"success": False, "error": f"Task '{task_id}' is already {task.status}."}
     
-    await _kill_proc(task.proc)
+    await _stop_proc(task.proc, task.marker)
     task.status = "killed"
     task.end_time = time.time()
     task.exit_code = -9

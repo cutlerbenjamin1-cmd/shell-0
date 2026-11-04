@@ -51,7 +51,9 @@ The tools can write anywhere and run anything, so the suite fences *itself* in
   per test - pytest-asyncio uses a fresh event loop per test, and a lock or
   subprocess bound to a closed loop would otherwise error on Windows;
 - terminal tests use only boring commands (`echo`, a `python -c` one-liner, a
-  controlled sleeper) - never anything destructive.
+  controlled sleeper) - never anything destructive. `shell='wsl'` tests skip when
+  there's no working WSL distro, and only start short commands and throwaway
+  sleeps; nothing runs `wsl --shutdown` or `--terminate`.
 
 ## Regression provenance
 
@@ -90,6 +92,14 @@ read the incident first.
 | Chunked `read` actually streams | `test_fs.py::test_chunked_read_streams_not_whole_file` | 2026-07-16 audit: the code comment claimed chunked (`offset`/`limit`) reads "allow larger files since we're not loading all at once", but the implementation `readlines()`'d the whole file regardless of `limit`. Now genuinely streamed. |
 | `js_exec` timeout kills the whole process tree | `test_js_exec.py::test_timeout_kills_process_tree` | 2026-07-16 audit: a timeout only killed the node process itself (`proc.kill()`), leaving anything it spawned (`child_process.spawn`) orphaned. Now mirrors `terminal_exec`'s tree-kill. |
 | Truncated output preserves the `error` field | `test_regression.py::test_truncate_output_preserves_error_field` | 2026-07-16 audit: the smart truncator's field list omitted `"error"`, so a failing call with an oversized string error fell straight to the metadata-only fallback envelope (which also excludes `error`) - the failure reason was silently dropped instead of trimmed. |
+| Valid content is written as sent | `test_fs.py::test_write_keeps_text_as_sent` | 2026-11-04: generic-text autofix had no parser, so it split one-liners at a literal `\n`, rewrote typographic punctuation, and turned valid JS invalid. Repairs are now `.py`/`.json` only and parse-gated. |
+| Files keep their line endings and encoding | `test_fs.py` byte fidelity section | 2026-11-04: text-mode I/O turned every write and edit on Windows into CRLF (a one-word edit flipped a whole LF file, and the diff hid it), CRLF in `new_text` became CR CR LF, and UTF-16/Latin-1 files read as mojibake or refused edits. |
+| `edit` is exact and refuses ambiguity | `test_fs.py::test_edit_does_not_reindent_new_text` + `::test_edit_ambiguous_match_fails_and_writes_nothing` | 2026-11-04: `edit` re-indented `new_text`, which made dedenting impossible, and silently replaced the first of several matches. |
+| `cmd.exe` refuses multi-line commands | `test_terminal.py::test_cmd_refuses_multi_line_and_runs_nothing` | 2026-11-04: `cmd /c` stops at the first line break and still exits 0, so the rest silently never ran and the call reported success. |
+| Output survives decoding | `test_terminal.py::test_decode_output` + `::test_decode_output_falls_back_per_line_to_oem` + `::test_python_child_prints_non_ascii` + `::test_first_line_indent_kept` | 2026-11-04: UTF-8 with `errors="replace"` destroyed OEM code page bytes, `wsl.exe` output arrived as UTF-16 with NULs, Python children crashed printing non-ASCII to the pipe, and `strip()` removed the first line's indent. |
+| `shell='wsl'` has no quoting layer and can't hit other work | `test_terminal.py` shell='wsl' section | 2026-11-04: cmd -> wsl -> bash mangled quotes and `%VAR%`. Scripts now go over stdin, deadlines are enforced in Linux, and stops signal only that task's marker because other work shares the VM. |
+| Oversized output keeps its data | `test_regression.py::test_truncate_output_keeps_nested_data` + `::test_truncate_output_keeps_grep_matches_structured` + `::test_real_grep_through_the_cap` | 2026-11-04: a response over the cap with no top-level text field came back as `success:true` with no data, and grep/search results collapsed into a single preview string. |
+| Truncation marker can't be misread | `test_regression.py::test_truncate_marker_reports_the_real_line_number` | 2026-11-04: "resume offset <char position>" read as a value for `fs read`'s line-based `offset`. |
 
 ## Adding tests
 

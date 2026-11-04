@@ -177,9 +177,11 @@ _TOOL_REGISTRY.register(
         "Full shell filesystem access (UNSANDBOXED, 50MB read limit). Use for all file operations. "
         "Doesn't encounter race conditions with file watchers. "
         "grep contains all the functionality of bash + powershell filesystem search. "
-        "Auto-fixes code fences and smart quotes on write. "
+        "Writes content as given and keeps an existing file's line endings and encoding; new files get exactly what's sent, except .bat/.cmd which use CRLF. "
+        "Only .py and .json get repairs, and only when they don't parse. read reports line_endings and encoding when they aren't LF/UTF-8. "
+        "Responses over about 15K chars get cut, so read large files in chunks with offset/limit. "
         "Actions: read, write, edit, delete, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, duplicates. "
-        "edit: [{old_text, new_text}]. grep: regex search in directories. "
+        "edit: [{old_text, new_text, replace_all}], exact text with no re-indenting; fails if old_text matches more than once unless replace_all is set. grep: regex search in directories. "
         "diff: compare files/strings. hash: SHA256/MD5 checksums. duplicates: find duplicate files by hash."
     ),
     input_schema={
@@ -196,9 +198,8 @@ _TOOL_REGISTRY.register(
             "offset": {"type": "number", "description": "Starting line (1-based) for read chunk or write insert/replace"},
             "limit": {"type": "number", "description": "Lines to read (0=all) or lines to replace in replace_lines mode"},
             "mode": {"type": "string", "enum": ["overwrite", "append", "insert", "replace_lines"], "description": "Write mode (default: overwrite)"},
-            "edits": {"type": "array", "description": "For edit: [{old_text, new_text}, ...]", "items": {"type": "object"}},
+            "edits": {"type": "array", "description": "For edit: [{old_text, new_text, replace_all}, ...]. A line break in old_text matches LF or CRLF. The batch is all-or-nothing.", "items": {"type": "object"}},
             "dry_run": {"type": "boolean", "description": "For edit: preview diff without writing"},
-            "preserve_indentation": {"type": "boolean", "description": "For edit: apply old_text's leading indentation to new_text (default: true)."},
             "max_depth": {"type": "number", "description": "For grep: max directory depth"},
             "max_results": {"type": "number", "description": "For grep: max matches"},
             "file_pattern": {"type": "string", "description": "For grep: file glob (*.py)"},
@@ -228,7 +229,9 @@ _TOOL_REGISTRY.register(
         "Execute shell commands. Returns {success, output, exit_code, duration_seconds}. "
         "Use for: git, npm, pip, system commands, anything requiring shell. "
         "UNRESTRICTED - full privileges, no sandboxing. "
-        "Windows: cmd.exe, Unix: bash. Process is KILLED at timeout (hard max 600s); default 120s foreground / 600s background. "
+        "Windows: cmd.exe, Unix: bash. cmd.exe refuses multi-line commands, because it would only run the first line. "
+        "On Windows, shell='wsl' runs the command as a bash script in WSL without going through cmd, so quoting, % and multi-line scripts are safe; timeouts and bg_kill stop only that command's own processes. "
+        "Process is KILLED at timeout (hard max 600s); default 120s foreground / 600s background. "
         "Background: run_in_background=true returns task_id; pass timeout=600 for long jobs. Use bg_status/bg_kill/bg_list to manage. For jobs >600s launch detached via 'powershell Start-Process -WindowStyle Hidden' and self-log to a file. "
         "For file ops prefer fs; for Python prefer python_exec."
     ),
@@ -239,7 +242,8 @@ _TOOL_REGISTRY.register(
                 "type": "string",
                 "description": "Shell command to execute. Supports pipes, redirects, chaining (&&, ||)."
             },
-            "cwd": {"type": "string", "description": "Working directory. Default: current dir."},
+            "cwd": {"type": "string", "description": "Working directory. Default: current dir. With shell='wsl' it can be a Windows or Linux path."},
+            "shell": {"type": "string", "enum": ["default", "wsl"], "description": "'default' is cmd.exe on Windows and bash elsewhere. 'wsl' (Windows only) runs bash inside WSL with no cmd quoting in between."},
             "timeout": {"type": "number", "description": "Seconds before the process is KILLED. Default: 120 foreground / 600 background. Max: 600. For >600s jobs launch detached via 'powershell Start-Process -WindowStyle Hidden' and log to a file."},
             "run_in_background": {"type": "boolean", "description": "Run command in background, return task_id immediately. Default: false."},
             "bg_status": {"type": "string", "description": "Get status/output of a background task by task_id."},
@@ -320,10 +324,11 @@ def _truncate_content_field(content: str, max_chars: int) -> tuple:
 
     tail_start = total - tail_size if tail_size > 0 else total
     omitted = total - head_size - (tail_size if tail_size > 0 else 0)
+    head_end_line = content.count("\n", 0, head_size) + 1
     marker = (
         f"\n\n... [{omitted:,} chars omitted | "
         f"showing 0:{head_size:,} + {tail_start:,}:{total:,} | "
-        f"resume offset {head_size}] ...\n\n"
+        f"head ends at char {head_size:,}, line {head_end_line:,} of this output] ...\n\n"
     )
 
     trunc_info = {
@@ -404,20 +409,58 @@ def _truncate_output(payload: dict, tool_name: str = "") -> dict:
         "original_size": actual_len,
         "max_size": OUTPUT_MAX_CHARS,
     }
-    for key in ["path", "action", "mode", "exit_code", "total_lines", "size", "query", "count"]:
+    for key in ["path", "root", "action", "mode", "exit_code", "total_lines", "size", "query", "pattern", "count", "files_matched", "files_searched"]:
         if key in payload:
             truncated_payload[key] = payload[key]
 
-    truncated_payload["note"] = "Response too large. Use offset/limit for chunked reads."
+    # List results (grep, search, list): keep them structured, fitting as many as the budget allows.
+    list_key = next((k for k in ("results", "items", "matches") if isinstance(payload.get(k), list) and payload[k]), None)
+    if list_key:
+        all_results = payload[list_key]
+        envelope = truncated_payload.copy()
+        envelope[list_key] = []
+        envelope["note"] = ""
+        budget = OUTPUT_MAX_CHARS - len(json.dumps(envelope, ensure_ascii=False)) - 200
+
+        fitted = []
+        used = 0
+        for r in all_results:
+            # +2 for the ", " separator, which adds up over a long list of short entries.
+            entry_size = len(json.dumps(r, ensure_ascii=False)) + 2
+            if used + entry_size > budget:
+                break
+            fitted.append(r)
+            used += entry_size
+
+        # Nothing fitted means a single oversized entry, which the preview below still covers.
+        if fitted:
+            truncated_payload[list_key] = fitted
+            total = len(all_results)
+            shown = len(fitted)
+            if shown < total:
+                truncated_payload["note"] = f"{shown} of {total} results shown (trimmed to fit {OUTPUT_MAX_CHARS} char limit)."
+                # grep sets truncated itself when it hits max_results, so the total above isn't the real total.
+                if payload.get("truncated") is True:
+                    truncated_payload["note"] += " The search also stopped at its own result limit, so there may be more."
+            return truncated_payload
+
+    current_text = json.dumps(payload, ensure_ascii=False)
+    content_text = next(
+        (payload[f] for f in content_fields if isinstance(payload.get(f), str) and len(payload[f]) * 2 >= len(current_text)),
+        None,
+    )
+    truncated_payload["note"] = (
+        "Response too large. preview holds the head and tail of the raw JSON."
+        if content_text is None
+        else "Response too large. Use offset/limit for chunked reads."
+    )
     envelope_size = len(json.dumps(truncated_payload, ensure_ascii=False))
     available_chars = OUTPUT_MAX_CHARS - envelope_size - 100
 
     if available_chars > 500:
-        for field in content_fields:
-            if field in payload and isinstance(payload[field], str):
-                preview, _, _ = _truncate_content_field(payload[field], available_chars)
-                truncated_payload["preview"] = preview
-                break
+        # When no top-level text field holds most of the data it's nested, so preview the JSON instead.
+        preview, _, _ = _truncate_content_field(current_text if content_text is None else content_text, available_chars)
+        truncated_payload["preview"] = preview
 
     return truncated_payload
 
@@ -460,7 +503,7 @@ async def call_tool(name: str, args: dict):
 # ======================================================
 async def main():
     capabilities = server.get_capabilities(NotificationOptions(), {})
-    init = InitializationOptions(server_name="shell-0", server_version="0.1.0", capabilities=capabilities)
+    init = InitializationOptions(server_name="shell-0", server_version="0.2.0", capabilities=capabilities)
     log("Starting stdio server...")
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, init)
