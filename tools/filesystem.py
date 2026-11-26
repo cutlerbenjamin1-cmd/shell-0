@@ -3,12 +3,14 @@
 
 import shutil
 import asyncio
+import base64
 import codecs
 import contextlib
 import io
 import itertools
 import os
 import json
+import math
 import re
 import fnmatch
 import tempfile
@@ -218,6 +220,102 @@ MAX_TREE_DEPTH = int(os.getenv("FS_MAX_TREE_DEPTH", "15"))  # Deep traversal for
 
 # No WORKING_ROOT restriction - full filesystem access
 SANDBOXED = False
+
+
+# =====================================================================================
+# IMAGES - read on an image file returns the image itself
+# =====================================================================================
+
+try:
+    from PIL import Image, ImageOps
+except ImportError:  # optional: without Pillow, common formats under the size limit pass through as-is
+    Image = ImageOps = None
+
+IMAGES_KEY = "_images"  # server.py sends these as MCP image blocks, not JSON text
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico"}
+# Models downscale anything past these, so sending more only costs bandwidth.
+IMAGE_MAX_EDGE = int(os.getenv("IMAGE_MAX_EDGE", "1568"))
+IMAGE_MAX_PIXELS = int(os.getenv("IMAGE_MAX_PIXELS", "1150000"))
+IMAGE_MAX_SLICES = int(os.getenv("IMAGE_MAX_SLICES", "6"))
+# Raw bytes: base64 adds a third, and common model APIs reject images over 5MB.
+IMAGE_MAX_BYTES = 3_500_000
+_IMAGE_TALL_RATIO = 2.0
+_PASSTHROUGH_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                     ".gif": "image/gif", ".webp": "image/webp"}
+
+
+def _image_plan(w: int, h: int) -> Tuple[int, int, int]:
+    """Return (scaled_w, scaled_h, slice_h). Tall images are sliced top to bottom so text stays legible."""
+    if h <= w * _IMAGE_TALL_RATIO:
+        s = min(1.0, IMAGE_MAX_EDGE / max(w, h), math.sqrt(IMAGE_MAX_PIXELS / (w * h)))
+        ws, hs = max(1, int(w * s)), max(1, int(h * s))  # truncate: rounding up can overshoot the limits
+        return ws, hs, hs
+    s = min(1.0, IMAGE_MAX_EDGE / w, math.sqrt(IMAGE_MAX_SLICES * IMAGE_MAX_PIXELS / (w * h)),
+            IMAGE_MAX_SLICES * IMAGE_MAX_EDGE / h)
+    while True:
+        ws, hs = max(1, int(w * s)), max(1, int(h * s))  # truncate: rounding up can overshoot the limits
+        slice_h = min(IMAGE_MAX_EDGE, IMAGE_MAX_PIXELS // ws)
+        if -(-hs // slice_h) <= IMAGE_MAX_SLICES:
+            return ws, hs, slice_h
+        s *= 0.97
+
+
+def _image_encode(im, jpeg: bool) -> Tuple[bytes, str]:
+    buf = io.BytesIO()
+    if not jpeg:
+        im.save(buf, "PNG")
+        if buf.tell() <= IMAGE_MAX_BYTES:
+            return buf.getvalue(), "image/png"
+        buf = io.BytesIO()
+    if im.mode == "RGBA":
+        flat = Image.new("RGB", im.size, (255, 255, 255))
+        flat.paste(im, mask=im.getchannel("A"))
+        im = flat
+    im.save(buf, "JPEG", quality=85)
+    return buf.getvalue(), "image/jpeg"
+
+
+def _passthrough_image(path: Path) -> Dict[str, Any]:
+    """Without Pillow: send common formats unchanged when they are small enough, else say what's needed."""
+    mime = _PASSTHROUGH_MIME.get(path.suffix.lower())
+    if mime is None:
+        raise ValueError(f"Showing {path.suffix} images needs Pillow: pip install pillow")
+    size = path.stat().st_size
+    if size > IMAGE_MAX_BYTES:
+        raise ValueError(f"Image is {size:,} bytes; shrinking it to send needs Pillow: pip install pillow")
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    meta = {"mime_type": mime, "resized": False, "note": "Pillow not installed: sent unchanged, not fitted to vision limits"}
+    return {"image": meta, IMAGES_KEY: [{"data": data, "mime_type": mime}]}
+
+
+def image_payload(path: Path) -> Dict[str, Any]:
+    """Decode an image file into {"image": metadata, IMAGES_KEY: [{data, mime_type}, ...]}, fitted to vision limits."""
+    if Image is None:
+        return _passthrough_image(path)
+    with Image.open(path) as src:
+        fmt = src.format
+        frames = getattr(src, "n_frames", 1)
+        im = ImageOps.exif_transpose(src)
+        if im.mode != "RGB":
+            im = im.convert("RGBA")
+            if im.getchannel("A").getextrema()[0] == 255:
+                im = im.convert("RGB")
+
+    w, h = im.size
+    ws, hs, slice_h = _image_plan(w, h)
+    if (ws, hs) != (w, h):
+        im = im.resize((ws, hs), Image.Resampling.LANCZOS, reducing_gap=3.0)
+
+    jpeg = fmt in ("JPEG", "MPO")
+    images = []
+    for top in range(0, hs, slice_h):
+        data, mime = _image_encode(im.crop((0, top, ws, min(top + slice_h, hs))), jpeg)
+        images.append({"data": base64.b64encode(data).decode("ascii"), "mime_type": mime})
+
+    meta = {"format": fmt, "width": w, "height": h, "sent_width": ws, "sent_height": hs, "slices": len(images)}
+    if frames > 1:
+        meta["frames"] = f"{frames} (first shown)"
+    return {"image": meta, IMAGES_KEY: images}
 
 
 # =====================================================================================
@@ -559,6 +657,10 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
                 "success": False,
                 "error": f"File too large ({size:,} bytes). Max: {MAX_READ_BYTES:,} bytes. Use offset/limit for chunked reading."
             }
+
+        if full.suffix.lower() in IMAGE_EXTENSIONS:
+            payload = await asyncio.to_thread(image_payload, full)
+            return {"success": True, "path": str(full), "size": size, **payload}
 
         # Convert 1-based offset to 0-based internal index
         # offset=0 or offset=1 both mean "start from first line" (backwards compat)

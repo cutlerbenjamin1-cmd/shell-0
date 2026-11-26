@@ -63,7 +63,7 @@ def log(msg: str):
 # ======================================================
 from mcp.server import Server, InitializationOptions, NotificationOptions
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.types import Tool, TextContent, ImageContent
 
 # SDK cancellation race fix (upstream #2416): cancel() and respond() race across
 # tasks on the _completed flag, and the assert in respond() can crash the server
@@ -180,6 +180,7 @@ _TOOL_REGISTRY.register(
         "Writes content as given and keeps an existing file's line endings and encoding; new files get exactly what's sent, except .bat/.cmd which use CRLF. "
         "Only .py and .json get repairs, and only when they don't parse. read reports line_endings and encoding when they aren't LF/UTF-8. "
         "Responses over about 15K chars get cut, so read large files in chunks with offset/limit. "
+        "read on .png/.jpg/.jpeg/.gif/.webp/.bmp/.tif/.tiff/.ico returns the image itself, sized to vision limits (tall images as up to 6 slices). "
         "Actions: read, write, edit, delete, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, duplicates. "
         "edit: [{old_text, new_text, replace_all}], exact text with no re-indenting; fails if old_text matches more than once unless replace_all is set. grep: regex search in directories. "
         "diff: compare files/strings. hash: SHA256/MD5 checksums. duplicates: find duplicate files by hash."
@@ -493,9 +494,14 @@ async def call_tool(name: str, args: dict):
 
     log(f"Completed: {name} in {time.time() - start:.3f}s")
     payload = result if isinstance(result, dict) else {"success": True, "result": result}
+    # Images travel as MCP image blocks; left in the JSON they would be truncated base64 text.
+    images = payload.pop(filesystem.IMAGES_KEY, None)
     payload = _truncate_output(payload, tool_name=name)
     payload = _sanitize_surrogates(payload)
-    return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+    content = [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+    if images:
+        content += [ImageContent(type="image", data=img["data"], mimeType=img["mime_type"]) for img in images]
+    return content
 
 
 # ======================================================

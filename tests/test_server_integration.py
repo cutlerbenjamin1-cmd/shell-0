@@ -4,6 +4,7 @@ These spawn `server.py` as a subprocess and speak MCP as a client, so they
 exercise the wiring the in-process tests skip: schema registration, dispatch,
 output truncation, surrogate sanitization, and JSON-RPC framing.
 """
+import base64
 import json
 
 from stdio_driver import call, connect
@@ -40,6 +41,20 @@ async def test_fs_roundtrip_over_stdio(tmp_path):
         assert w["success"] is True
         r = await call(session, "fs", {"action": "read", "path": str(target)})
     assert r["content"] == "over-stdio\n"
+
+
+async def test_fs_read_image_arrives_as_image_block(tmp_path, png_bytes):
+    # Works with or without Pillow: a small PNG is sent either fitted or unchanged.
+    p = tmp_path / "pic.png"
+    p.write_bytes(png_bytes(120, 80))
+    async with connect(env=_audit_env(tmp_path), cwd=str(tmp_path)) as session:
+        result = await session.call_tool("fs", {"action": "read", "path": str(p)})
+    assert [c.type for c in result.content] == ["text", "image"]
+    meta = json.loads(result.content[0].text)
+    assert meta["success"] is True
+    assert "_images" not in meta  # the pixels travel in the image block, not the JSON
+    assert result.content[1].mimeType == "image/png"
+    assert base64.b64decode(result.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")
 
 
 async def test_python_exec_over_stdio(tmp_path):

@@ -10,3 +10,8 @@ mcp>=1.22.0,<2
 # Optional: let python_exec(extended_imports=true) pre-import these if present.
 # numpy
 # pandas
+
+# Optional: fs(action="read") on an image fits it to vision limits (resize, slice
+# tall pages) with Pillow. Without it, small PNG/JPEG/GIF/WebP files are still
+# sent, unchanged; other formats and big files ask for Pillow.
+# pillow

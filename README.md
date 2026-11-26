@@ -6,7 +6,7 @@ This is deliberately not sandboxed. Point it at a machine you control, and under
 
 ## Tools
 
-- `fs` - filesystem access: read, write, edit, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, and duplicate detection. 50 MB read cap (`FS_MAX_READ_BYTES`), no file-watcher race conditions. Content is written as sent: an existing file keeps its line endings and encoding (UTF-8, UTF-8 BOM, UTF-16, Latin-1), and new files get exactly what was sent, except `.bat`/`.cmd`, which use CRLF. Only `.py` and `.json` get repairs (code fences, smart-quote delimiters), only when the content doesn't parse, and a repair is kept only if it makes the content parse. A Python write that still won't parse is rejected; other file types are never rewritten. `edit` replaces exact text with no re-indenting and fails if `old_text` matches more than once, unless `replace_all` is set.
+- `fs` - filesystem access: read, write, edit, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, and duplicate detection. 50 MB read cap (`FS_MAX_READ_BYTES`), no file-watcher race conditions. Content is written as sent: an existing file keeps its line endings and encoding (UTF-8, UTF-8 BOM, UTF-16, Latin-1), and new files get exactly what was sent, except `.bat`/`.cmd`, which use CRLF. Only `.py` and `.json` get repairs (code fences, smart-quote delimiters), only when the content doesn't parse, and a repair is kept only if it makes the content parse. A Python write that still won't parse is rejected; other file types are never rewritten. `edit` replaces exact text with no re-indenting and fails if `old_text` matches more than once, unless `replace_all` is set. `read` on an image (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`, `.tif`, `.ico`) returns the image itself as an MCP image block, so the model actually sees it: fitted to vision limits, with tall images split top to bottom into up to 6 slices so text stays legible. That fitting uses Pillow; without it, small PNG/JPEG/GIF/WebP files are sent unchanged and anything else asks you to install it.
 - `python_exec` - run Python with the full standard library and whatever is installed in the server's environment. Code runs in a persistent worker subprocess, so module-level state survives across calls and a timeout is a real `SIGKILL` of the worker, not a best-effort nudge - the next call just gets a fresh one. Broken code gets fence and quote repairs, kept only if the result parses.
 - `js_exec` - run JavaScript in a real Node.js process. A `state` object persists across calls, loaded from and saved to a JSON file on disk; concurrent calls are serialized so they can't race that file. Requires Node.js on PATH.
 - `terminal` - run shell commands (cmd.exe on Windows, bash elsewhere), with optional background jobs you can poll and kill. A timeout kills the whole process tree it spawned, not just the top-level command. cmd.exe refuses multi-line commands, because it would silently run only the first line. On Windows, `shell='wsl'` runs the command as a bash script in WSL with no cmd quoting in between, so `%`, quotes and multi-line scripts are safe, and its timeouts and kills stop only that command's own processes. Output decodes correctly from UTF-8, the Windows OEM code page, or UTF-16, and keeps its indentation.
@@ -43,7 +43,7 @@ Or skip packaging entirely, install the one dependency, and run `server.py` dire
 pip install -r requirements.txt
 ```
 
-For `js_exec`, install Node.js from https://nodejs.org and make sure `node` is on your PATH. `python_exec(extended_imports=true)` can pre-import numpy/pandas if you add the extra: `pip install "shell-0[extended]"`.
+For `js_exec`, install Node.js from https://nodejs.org and make sure `node` is on your PATH. `python_exec(extended_imports=true)` can pre-import numpy/pandas if you add the extra: `pip install "shell-0[extended]"`. For images in `fs read`, add Pillow: `pip install "shell-0[images]"` (or just `pip install pillow`).
 
 ## Use it with an MCP client
 
@@ -93,6 +93,7 @@ All optional, set as environment variables:
 - `FS_MAX_TREE_DEPTH` - max directory depth for `tree`, `search`, and `grep` (default: 15).
 - `OUTPUT_MAX_CHARS` - hard cap on a single tool result before it gets truncated (default: 15000).
 - `PYTHON_EXEC_TIMEOUT` - `python_exec` timeout in seconds (default: 30).
+- `IMAGE_MAX_EDGE` / `IMAGE_MAX_PIXELS` / `IMAGE_MAX_SLICES` - how `fs read` fits images: longest edge in pixels (default: 1568), pixels per image (default: 1150000), and slices for a tall image (default: 6). Models downscale anything bigger anyway, so raising these mostly costs tokens.
 - `PYTHON_EXEC_MAX_MEMORY` - `python_exec` worker address-space cap in bytes (default: 8GB). POSIX only (RLIMIT_AS); no-op on Windows, which has no equivalent cheap hard cap.
 - `PYTHON_EXEC_MAX_OUTPUT` - max captured stdout/stderr chars per `python_exec` call before clipping (default: 1,000,000).
 - `JS_EXEC_TIMEOUT` - `js_exec` timeout in seconds (default: 30).

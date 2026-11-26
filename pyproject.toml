@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shell-0"
-version = "0.2.1"
+version = "0.3.0"
 description = "MCP server for unsandboxed local system access: fs, python_exec, js_exec, terminal, with a forensic audit trail."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,7 +23,10 @@ dependencies = [
 # python_exec(extended_imports=true) pre-imports these if present. js_exec also
 # needs Node.js on PATH (not a pip package).
 extended = ["numpy", "pandas"]
-test = ["pytest>=8", "pytest-asyncio>=0.23"]
+# fs(action="read") fits images to vision limits with Pillow. Without it, small
+# PNG/JPEG/GIF/WebP files are still sent, unchanged.
+images = ["pillow"]
+test = ["pytest>=8", "pytest-asyncio>=0.23", "pillow"]
 
 [project.scripts]
 shell-0 = "server:run"

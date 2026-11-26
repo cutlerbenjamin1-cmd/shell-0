@@ -20,7 +20,9 @@ python manual.py          # interactive: drive the real server over stdio by han
 python manual.py --audit-tmp   # ...with the forensic audit redirected to a temp dir
 ```
 
-`js_exec` tests skip automatically when Node.js isn't on `PATH`.
+`js_exec` tests skip automatically when Node.js isn't on `PATH`, and image tests that
+need Pillow skip when it isn't installed (the `test` extra includes it). The
+no-Pillow image paths are always tested.
 
 ## The three layers
 

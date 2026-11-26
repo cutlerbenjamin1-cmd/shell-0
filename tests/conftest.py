@@ -15,7 +15,9 @@ effects, so the suite must keep itself hermetic:
 """
 import asyncio
 import shutil
+import struct
 import sys
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -95,6 +97,20 @@ def _fresh_async_primitives(monkeypatch):
     python_runner._reset_worker()
     yield
     python_runner._reset_worker()
+
+
+def _png_bytes(width, height, rgb=(200, 30, 30)):
+    """A valid solid-color RGB PNG, built without Pillow so no-Pillow paths can be tested too."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    rows = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+@pytest.fixture
+def png_bytes():
+    return _png_bytes
 
 
 @pytest.fixture

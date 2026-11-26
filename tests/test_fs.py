@@ -3,7 +3,9 @@
 Every test verifies against the filesystem itself (the ground truth) wherever a
 side effect exists, and against the returned payload for read-only actions.
 """
+import base64
 import hashlib
+import io
 from pathlib import Path
 
 import pytest
@@ -955,3 +957,89 @@ def test_audit_never_overwrites_an_existing_file(tmp_path, frozen_clock, monkeyp
     with fsmod._open_new_audit_file(tmp_path, "a.txt") as f:
         f.write("second")
     assert sorted(p.read_text(encoding="utf-8") for p in tmp_path.iterdir()) == ["first", "second"]
+
+
+# ---------------------------------- images -----------------------------------
+
+def _open_sent(img):
+    from PIL import Image
+    return Image.open(io.BytesIO(base64.b64decode(img["data"])))
+
+
+async def test_read_image_returns_image_blocks(tmp_path, png_bytes):
+    pytest.importorskip("PIL")
+    p = tmp_path / "pic.png"
+    p.write_bytes(png_bytes(300, 200))
+    r = await fsmod.fs(action="read", path=str(p))
+    assert r["success"] is True and "content" not in r
+    assert r["image"] == {"format": "PNG", "width": 300, "height": 200,
+                          "sent_width": 300, "sent_height": 200, "slices": 1}
+    [img] = r[fsmod.IMAGES_KEY]
+    assert img["mime_type"] == "image/png"
+    assert _open_sent(img).size == (300, 200)
+
+
+async def test_read_large_image_is_fitted_to_vision_limits(tmp_path, png_bytes):
+    pytest.importorskip("PIL")
+    p = tmp_path / "big.png"
+    p.write_bytes(png_bytes(4000, 3000))
+    r = await fsmod.fs(action="read", path=str(p))
+    meta = r["image"]
+    assert (meta["width"], meta["height"]) == (4000, 3000)
+    assert max(meta["sent_width"], meta["sent_height"]) <= fsmod.IMAGE_MAX_EDGE
+    assert meta["sent_width"] * meta["sent_height"] <= fsmod.IMAGE_MAX_PIXELS
+    [img] = r[fsmod.IMAGES_KEY]
+    assert _open_sent(img).size == (meta["sent_width"], meta["sent_height"])
+
+
+async def test_read_tall_image_comes_back_in_slices(tmp_path, png_bytes):
+    pytest.importorskip("PIL")
+    p = tmp_path / "page.png"
+    p.write_bytes(png_bytes(1000, 6000))
+    r = await fsmod.fs(action="read", path=str(p))
+    slices = [_open_sent(img) for img in r[fsmod.IMAGES_KEY]]
+    assert 1 < len(slices) <= fsmod.IMAGE_MAX_SLICES
+    assert len(slices) == r["image"]["slices"]
+    assert all(s.width == r["image"]["sent_width"] for s in slices)
+    assert all(s.height <= fsmod.IMAGE_MAX_EDGE and s.width * s.height <= fsmod.IMAGE_MAX_PIXELS for s in slices)
+    assert sum(s.height for s in slices) == r["image"]["sent_height"]
+
+
+async def test_read_jpeg_stays_jpeg(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    p = tmp_path / "photo.jpg"
+    Image.new("RGB", (640, 480), (10, 120, 200)).save(p, "JPEG")
+    r = await fsmod.fs(action="read", path=str(p))
+    assert r[fsmod.IMAGES_KEY][0]["mime_type"] == "image/jpeg"
+
+
+async def test_read_corrupt_image_fails_cleanly(tmp_path):
+    pytest.importorskip("PIL")
+    p = tmp_path / "broken.png"
+    p.write_bytes(b"not an image at all")
+    r = await fsmod.fs(action="read", path=str(p))
+    assert r["success"] is False and r["error"]
+
+
+async def test_read_image_without_pillow_sends_it_unchanged(tmp_path, png_bytes, monkeypatch):
+    monkeypatch.setattr(fsmod, "Image", None)
+    raw = png_bytes(64, 48)
+    p = tmp_path / "small.png"
+    p.write_bytes(raw)
+    r = await fsmod.fs(action="read", path=str(p))
+    assert r["success"] is True and r["image"]["resized"] is False
+    [img] = r[fsmod.IMAGES_KEY]
+    assert img["mime_type"] == "image/png"
+    assert base64.b64decode(img["data"]) == raw
+
+
+async def test_read_image_without_pillow_says_what_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(fsmod, "Image", None)
+    bmp = tmp_path / "old.bmp"
+    bmp.write_bytes(b"BM" + b"\0" * 64)
+    huge = tmp_path / "huge.png"
+    huge.write_bytes(b"\x89PNG" + b"\0" * (fsmod.IMAGE_MAX_BYTES + 1))
+    for p in (bmp, huge):
+        r = await fsmod.fs(action="read", path=str(p))
+        assert r["success"] is False
+        assert "pip install pillow" in r["error"]
