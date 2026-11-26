@@ -37,6 +37,7 @@ import tools.js_runner as js_runner
 import tools.terminal_exec as terminal_exec
 
 NODE = shutil.which("node")
+AUDIT_MODULES = (filesystem, python_runner, js_runner, terminal_exec)
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +55,15 @@ def isolate_audit(tmp_path, monkeypatch):
         monkeypatch.setattr(mod, "EXEC_AUDIT_ROOT", exec_audit)
         monkeypatch.setattr(mod, "EXEC_AUDIT_SESSION_DIR", None)
         monkeypatch.setattr(mod, "AUDIT_DISABLED", True)
-    return {"fs_audit": fs_audit, "exec_audit": exec_audit}
+    for mod in AUDIT_MODULES:
+        monkeypatch.setattr(mod, "_audit_size", None)
+        monkeypatch.setattr(mod, "_audit_last_scan", float("-inf"))
+        monkeypatch.setattr(mod, "_audit_worker", None)
+    yield {"fs_audit": fs_audit, "exec_audit": exec_audit}
+    # A prune thread must not outlive its test and scan the next test's audit root.
+    for mod in AUDIT_MODULES:
+        if mod._audit_worker is not None:
+            mod._audit_worker.join(10)
 
 
 @pytest.fixture

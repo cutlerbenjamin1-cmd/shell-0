@@ -19,7 +19,7 @@ Every filesystem change and every code or command execution is written to a roll
 - Reads, greps, filename searches, and touches are timestamped in an access log.
 - Python, JavaScript, and shell executions are saved with their source, status, and output.
 
-Logs live under `./data/` next to the server, split into per-session folders, and self-prune at 50 MB (oldest first, checked on every write - not just at startup). This is accountability, not sandboxing. The tools still do whatever you ask; you just get a full paper trail of it. The one exception: `rmdir` refuses to delete drive roots, UNC roots, or your home directory outright, with no override - the only hardcoded guardrail in an otherwise unrestricted tool.
+Logs live under `./data/` next to the server, split into per-session folders, and self-prune at 50 MB, oldest first. Each tool keeps a running count of what it has logged, so no call ever scans the log folder; when the count passes the cap, a background thread trims the oldest files down to 90% of it. This is accountability, not sandboxing. The tools still do whatever you ask; you just get a full paper trail of it. The one exception: `rmdir` refuses to delete drive roots, UNC roots, or your home directory outright, with no override - the only hardcoded guardrail in an otherwise unrestricted tool.
 
 Move it with `FS_AUDIT_ROOT` / `EXEC_AUDIT_ROOT`, or turn it off entirely with `SHELL0_AUDIT_DISABLE=1`. Each tool module (`tools/filesystem.py`, `tools/python_runner.py`, `tools/js_runner.py`, `tools/terminal_exec.py`) carries its own copy of this audit logic rather than importing a shared one - deliberately, so any single tool file can be lifted out and dropped into another project with nothing else to bring along.
 
@@ -88,7 +88,7 @@ All optional, set as environment variables:
 
 - `SHELL0_AUDIT_DISABLE` - set to `1` to turn the audit off (default: on).
 - `FS_AUDIT_ROOT` / `EXEC_AUDIT_ROOT` - move the audit logs somewhere other than `./data`.
-- `FS_AUDIT_MAX_MB` / `EXEC_AUDIT_MAX_MB` - audit size cap before pruning (default: 50).
+- `FS_AUDIT_MAX_MB` / `EXEC_AUDIT_MAX_MB` - audit size cap before pruning (default: 50). A bigger cap keeps more history and costs nothing per call.
 - `FS_MAX_READ_BYTES` - full-file read cap in bytes for `fs(action="read")` with no `limit` (default: 50MB). Chunked reads (`offset`/`limit`) stream instead of loading the whole file, so they aren't subject to this cap.
 - `FS_MAX_TREE_DEPTH` - max directory depth for `tree`, `search`, and `grep` (default: 15).
 - `OUTPUT_MAX_CHARS` - hard cap on a single tool result before it gets truncated (default: 15000).

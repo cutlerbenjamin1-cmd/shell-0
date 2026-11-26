@@ -617,14 +617,12 @@ async def test_rejected_write_leaves_no_phantom_audit(tmp_path, audit_on):
 
 @pytest.mark.regression
 async def test_audit_prune_caps_single_process_growth(tmp_path, audit_on, monkeypatch):
-    # REGRESSION: the audit size cap once pruned only once per process (at the
-    # first write), so a single long-lived session's OWN growth was never
-    # re-checked - it grew unbounded. Pruning now runs on every write, at file
-    # granularity, and must never delete the current session dir out from under
-    # itself (a bug briefly introduced and caught during this fix). (audit 2026-07-16)
+    # REGRESSION: one process's own growth must be held to the cap without deleting its live session dir.
     fs_audit = audit_on["fs_audit"]
     monkeypatch.setattr(fsmod, "AUDIT_MAX_SIZE_MB", 1)   # 1 MB cap
-    monkeypatch.setattr(fsmod, "AUDIT_SESSION_DIR", None)
+    monkeypatch.setattr(fsmod, "_AUDIT_MIN_RESCAN", 0.0)
+    # Prune inline rather than on its thread, so the assertions below are deterministic.
+    monkeypatch.setattr(fsmod, "_start_audit_prune", fsmod._rescan_and_prune_audit)
 
     payload = "A" * 50_000
     target = tmp_path / "churn.txt"
@@ -637,11 +635,27 @@ async def test_audit_prune_caps_single_process_growth(tmp_path, audit_on, monkey
         await fsmod.fs(action="write", path=str(target), content=payload + str(i))
 
     cap = 1 * 1024 * 1024
-    assert folder_bytes() <= cap * 1.5, "audit folder grew past the cap (prune not running per-write)"
+    assert folder_bytes() <= cap, "audit folder grew past the cap"
+    assert fsmod._audit_size == folder_bytes(), "running count drifted from what is on disk"
     # the current session survived and still holds records => audit still working
     sess = fsmod.AUDIT_SESSION_DIR
     assert sess is not None and sess.exists()
     assert any(f.is_file() for f in sess.iterdir())
+
+
+@pytest.mark.regression
+async def test_audit_writes_never_rescan_the_folder(tmp_path, audit_on, monkeypatch):
+    # REGRESSION: every audited call walked the whole audit folder, which stalled the server once it filled.
+    scans = []
+    real = fsmod._rescan_and_prune_audit
+    monkeypatch.setattr(fsmod, "_start_audit_prune", lambda: (scans.append(1), real()))
+    p = tmp_path / "f.txt"
+    for i in range(50):
+        await fsmod.fs(action="write", path=str(p), content=str(i))
+        await fsmod.fs(action="read", path=str(p))
+    assert len(scans) == 1, "under the cap, only the first write's baseline scan may run"
+    on_disk = sum(f.stat().st_size for f in audit_on["fs_audit"].rglob("*") if f.is_file())
+    assert fsmod._audit_size == on_disk
 
 
 @pytest.mark.regression

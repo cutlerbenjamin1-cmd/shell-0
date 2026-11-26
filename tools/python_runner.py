@@ -21,6 +21,8 @@ import traceback
 import ast
 import itertools
 import platform
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -37,75 +39,118 @@ EXEC_AUDIT_ROOT = Path(os.getenv("EXEC_AUDIT_ROOT", str(_DEFAULT_EXEC_AUDIT_ROOT
 EXEC_AUDIT_MAX_SIZE_MB = int(os.getenv("EXEC_AUDIT_MAX_MB", "50"))
 EXEC_AUDIT_SESSION_DIR: Optional[Path] = None
 
+# Writers keep a running byte count; only a background thread ever scans the folder.
+_AUDIT_PRUNE_TO = 0.9         # prune down to this fraction of the cap
+_AUDIT_MIN_RESCAN = 30.0      # seconds between rescans while over the cap
+_AUDIT_RESYNC = 600.0         # rescan at least this often; the other exec tools share the folder
+_audit_lock = threading.RLock()
+_audit_size: Optional[int] = None
+_audit_last_scan = float("-inf")
+_audit_worker: Optional[threading.Thread] = None
+
 
 def _get_exec_audit_session_dir() -> Path:
-    """Get or create the current session's audit directory.
-
-    Prunes on every call, not just when the session directory is first
-    created - otherwise a single long-running process's own audit growth is
-    never re-checked against the size cap after the first write.
-    """
+    """Current session's audit dir; re-created if another process pruned it while empty."""
     global EXEC_AUDIT_SESSION_DIR
     if EXEC_AUDIT_SESSION_DIR is None:
-        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        EXEC_AUDIT_SESSION_DIR = EXEC_AUDIT_ROOT / timestamp
-        EXEC_AUDIT_SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    _prune_old_exec_sessions()
+        EXEC_AUDIT_SESSION_DIR = EXEC_AUDIT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    EXEC_AUDIT_SESSION_DIR.mkdir(parents=True, exist_ok=True)
     return EXEC_AUDIT_SESSION_DIR
 
 
-def _get_exec_audit_folder_size() -> int:
-    """Get total size of audit folder in bytes."""
-    total = 0
-    if EXEC_AUDIT_ROOT.exists():
-        for f in EXEC_AUDIT_ROOT.rglob("*"):
-            if f.is_file():
+def _note_audit_write(nbytes: int) -> None:
+    """Count bytes written; start a background rescan when over the cap or stale."""
+    global _audit_size
+    with _audit_lock:
+        if _audit_size is not None:
+            _audit_size += nbytes
+        since = time.monotonic() - _audit_last_scan
+        due = (_audit_size is None
+               or (_audit_size > EXEC_AUDIT_MAX_SIZE_MB * 1024 * 1024 and since >= _AUDIT_MIN_RESCAN)
+               or since >= _AUDIT_RESYNC)
+        if due and (_audit_worker is None or not _audit_worker.is_alive()):
+            _start_audit_prune()
+
+
+def _start_audit_prune() -> None:
+    global _audit_worker
+    _audit_worker = threading.Thread(target=_rescan_and_prune_audit, name="python-audit-prune", daemon=True)
+    _audit_worker.start()
+
+
+def _rescan_and_prune_audit() -> None:
+    """Scan the folder once; if over the cap, delete oldest files (never the newest) down to 90%."""
+    global _audit_size, _audit_last_scan
+    try:
+        files, total, stack = [], 0, [str(EXEC_AUDIT_ROOT)]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            elif e.is_file(follow_symlinks=False):
+                                st = e.stat(follow_symlinks=False)
+                                files.append((st.st_mtime, st.st_size, e.path))
+                                total += st.st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        max_bytes = EXEC_AUDIT_MAX_SIZE_MB * 1024 * 1024
+        if total > max_bytes and len(files) > 1:
+            files.sort()
+            emptied = set()
+            for _, size, path in files[:-1]:
+                if total <= max_bytes * _AUDIT_PRUNE_TO:
+                    break
                 try:
-                    total += f.stat().st_size
+                    os.unlink(path)
+                    total -= size
+                    emptied.add(os.path.dirname(path))
                 except OSError:
                     pass
-    return total
-
-
-def _prune_old_exec_sessions() -> None:
-    """Delete the oldest audit files (FIFO by mtime) until under the size cap.
-
-    Runs at individual-file granularity rather than whole session folders, so
-    a single long-running session that alone exceeds the cap gets pruned too -
-    not just stale folders left over from previous runs. Always keeps at
-    least one file, and never removes the directory currently in use for this
-    process's own session - even though it is momentarily empty right after
-    creation, a file is about to be written into it by the caller.
-    """
-    max_bytes = EXEC_AUDIT_MAX_SIZE_MB * 1024 * 1024
-    while _get_exec_audit_folder_size() > max_bytes:
-        try:
-            files = [f for f in EXEC_AUDIT_ROOT.rglob("*") if f.is_file()]
-        except OSError:
-            break
-        if len(files) <= 1:
-            break
-        try:
-            oldest = min(files, key=lambda f: f.stat().st_mtime)
-            parent = oldest.parent
-            oldest.unlink()
-            if parent != EXEC_AUDIT_SESSION_DIR and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-        except OSError:
-            break
+            keep = {os.path.normcase(os.path.abspath(p)) for p in (EXEC_AUDIT_ROOT, EXEC_AUDIT_SESSION_DIR) if p}
+            for d in emptied:
+                if os.path.normcase(os.path.abspath(d)) not in keep:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(d)  # only succeeds if the prune left it empty
+    except Exception:
+        total = None  # housekeeping must never break the tool; the next resync retries
+    with _audit_lock:
+        _audit_last_scan = time.monotonic()
+        if total is not None:
+            _audit_size = total
+        elif _audit_size is None:
+            _audit_size = 0
 
 
 _audit_seq = itertools.count()
 
 
+@contextlib.contextmanager
 def _open_new_audit_file(session_dir: Path, suffix: str, **open_kwargs):
-    """Open a new audit file. A clock tick can hold several events, and "w" would erase all but the last."""
+    """Open a new audit file; its size is counted on close."""
+    # Exclusive create: a clock tick can hold several events, and "w" would erase all but the last.
     timestamp = datetime.now().strftime("%H-%M-%S_%f")
     while True:
         try:
-            return open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+            f = open(session_dir / f"{timestamp}_{next(_audit_seq):06d}_{suffix}", "x", encoding="utf-8", **open_kwargs)
+            break
         except FileExistsError:
             pass
+    try:
+        yield f
+    finally:
+        size = 0
+        try:
+            f.flush()
+            size = os.fstat(f.fileno()).st_size
+        except (OSError, ValueError):
+            pass
+        f.close()
+        _note_audit_write(size)
 
 
 def _log_python_exec(code: str, success: bool = True, error: str = "") -> None:
