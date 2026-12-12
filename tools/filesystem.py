@@ -18,6 +18,7 @@ import difflib
 import hashlib
 import threading
 import time
+import unicodedata
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -217,6 +218,8 @@ def _read_file_for_audit(path: Path) -> Optional[str]:
 
 MAX_READ_BYTES = int(os.getenv("FS_MAX_READ_BYTES", str(50 * 1024 * 1024)))  # 50MB default
 MAX_TREE_DEPTH = int(os.getenv("FS_MAX_TREE_DEPTH", "15"))  # Deep traversal for projects
+GREP_MAX_FILE_BYTES = 2 * 1024 * 1024
+GREP_EXCLUDE_DIRS = (".git", ".venv", "venv", "node_modules", "__pycache__")
 
 # No WORKING_ROOT restriction - full filesystem access
 SANDBOXED = False
@@ -552,6 +555,39 @@ def _split_lines(text: str) -> List[str]:
     return list(io.StringIO(text, newline=""))
 
 
+# C0/C1 controls except tab and line breaks, zero-width, bidi and BOM chars (\U escapes: tool calls decode \u+hex).
+_INVISIBLE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\U0000061c\U0000200b-\U0000200f\U0000202a-\U0000202e\U00002066-\U00002069\U0000feff]")
+
+
+def _invisible_chars_warning(numbered_lines, only: set, lead: str) -> Optional[str]:
+    """Name each character of `only` found in (line_number, text) pairs, with its line numbers."""
+    found: Dict[str, List[int]] = {}
+    for line_no, text in numbered_lines:
+        for ch in set(_INVISIBLE_RE.findall(text)) & only:
+            found.setdefault(ch, []).append(line_no)
+    if not found:
+        return None
+    parts = []
+    for ch in sorted(found):
+        lines = found[ch]
+        shown = ", ".join(map(str, lines[:10])) + (f" (+{len(lines) - 10} more)" if len(lines) > 10 else "")
+        name = unicodedata.name(ch, "control character")
+        parts.append(f"U+{ord(ch):04X} {name} on line{'s' if len(lines) > 1 else ''} {shown}")
+    return (
+        f"{lead}: " + "; ".join(parts) + ". If you meant an escape such as \\u061c as text: tool calls deliver \\uXXXX "
+        "as the character itself (and \\\\uXXXX as two backslashes), so spell it another way, e.g. \\U0000061c or \\N{ARABIC LETTER MARK} in Python."
+    )
+
+
+def _excerpt(text: str, start: int, end: int, width: Optional[int]) -> Tuple[str, bool]:
+    """Cut text to `width` chars centred on text[start:end], with an ellipsis on each cut side."""
+    if width is None or len(text) <= width:
+        return text, False
+    lo = max(0, min(start - max(0, width - (end - start)) // 2, len(text) - width))
+    hi = lo + width
+    return ("\N{HORIZONTAL ELLIPSIS}" if lo else "") + text[lo:hi] + ("\N{HORIZONTAL ELLIPSIS}" if hi < len(text) else ""), True
+
+
 def _file_profile(full: Path) -> Tuple[str, bytes, Optional[str]]:
     """Sample an existing file for its (encoding, bom, dominant line ending)."""
     with open(full, "rb") as f:
@@ -621,30 +657,38 @@ def _resolve_path(path: str) -> Path:
 # FILE OPERATIONS
 # =====================================================================================
 
-async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any]:
+async def read_file(path: str, offset: int = 1, limit: int = 0, char_offset: int = 0, char_limit: int = 0) -> Dict[str, Any]:
     """
-    Read a file with optional line-based chunking.
+    Read a file with optional line-based and char-based chunking.
 
     Args:
         path: File path (absolute or relative)
         offset: Starting line number (1-based, default 1 = first line)
                 Matches Claude's native Read tool line numbering.
         limit: Max lines to return (0 = all remaining lines)
+        char_offset: Chars to skip in the text the offset/limit lines select (line breaks count as one)
+        char_limit: Max chars to return from there (0 = all)
 
     Returns:
         success, path, content, size, total_lines, offset (1-based), lines_returned
-        If chunked: includes has_more flag
+        If chunked: includes has_more flag. Char paging adds char_offset, total_chars
+        and, while more text remains, next_char_offset.
 
     Note: Line numbers are 1-based to match native Read tool output.
     """
     try:
         full = _resolve_path(path)
-        
+        char_offset = max(0, int(char_offset or 0))
+        char_limit = max(0, int(char_limit or 0))
+        char_paged = char_offset > 0 or char_limit > 0
+
         # Audit logging - log read access with line details
         line_details = ""
         if offset > 1 or limit > 0:
             line_details = f"lines {offset}-{offset + limit - 1 if limit else 'end'}"
-        _log_access("read", str(full), line_details)
+        if char_paged:
+            line_details += f" chars {char_offset}+{char_limit or 'all'}"
+        _log_access("read", str(full), line_details.strip())
 
         if not full.is_file():
             return {"success": False, "error": f"File not found: {full}"}
@@ -652,10 +696,10 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
         size = full.stat().st_size
 
         # For chunked reads, allow larger files since we're not loading all at once
-        if limit == 0 and size > MAX_READ_BYTES:
+        if limit == 0 and char_limit == 0 and size > MAX_READ_BYTES:
             return {
                 "success": False,
-                "error": f"File too large ({size:,} bytes). Max: {MAX_READ_BYTES:,} bytes. Use offset/limit for chunked reading."
+                "error": f"File too large ({size:,} bytes). Max: {MAX_READ_BYTES:,} bytes. Use offset/limit or char_offset/char_limit for chunked reading."
             }
 
         if full.suffix.lower() in IMAGE_EXTENSIONS:
@@ -665,7 +709,7 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
         # Convert 1-based offset to 0-based internal index
         # offset=0 or offset=1 both mean "start from first line" (backwards compat)
         internal_offset = max(0, offset - 1) if offset > 0 else 0
-        chunked = internal_offset > 0 or limit > 0
+        chunked = internal_offset > 0 or limit > 0 or char_paged
 
         with open(full, "rb") as f:
             head = f.read(8192)
@@ -678,8 +722,9 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
             # Stream so chunked reads stay O(limit) in memory on files too big to read whole.
             # newline="" keeps \r\n visible long enough to count before every line break is shown as \n.
             selected = []
-            total = crlf = lf = 0
+            total = crlf = lf = seen = 0
             end = None if limit == 0 else internal_offset + limit
+            char_end = char_offset + char_limit if char_limit else None
             with open(full, "r", encoding=encoding, newline="") as f:
                 for i, line in enumerate(f):
                     total += 1
@@ -688,15 +733,23 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
                     elif line.endswith("\n"):
                         lf += 1
                     if i >= internal_offset and (end is None or i < end):
-                        selected.append(line.replace("\r\n", "\n").replace("\r", "\n"))
-            return selected, total, _line_ending_name(crlf, lf)
+                        line = line.replace("\r\n", "\n").replace("\r", "\n")
+                        if char_paged:
+                            lo = max(0, char_offset - seen)
+                            hi = len(line) if char_end is None else min(len(line), char_end - seen)
+                            if lo < hi:
+                                selected.append(line[lo:hi])
+                            seen += len(line)
+                        else:
+                            selected.append(line)
+            return selected, total, _line_ending_name(crlf, lf), seen
 
         encoding_name = bom_encoding or "utf-8"
         try:
-            lines, total_lines, line_endings = await asyncio.to_thread(_read, _BOM_READ_CODECS.get(bom_encoding, "utf-8"))
+            lines, total_lines, line_endings, total_chars = await asyncio.to_thread(_read, _BOM_READ_CODECS.get(bom_encoding, "utf-8"))
         except UnicodeDecodeError:
             encoding_name = "latin-1"
-            lines, total_lines, line_endings = await asyncio.to_thread(_read, "latin-1")
+            lines, total_lines, line_endings, total_chars = await asyncio.to_thread(_read, "latin-1")
 
         file_format = {}
         if encoding_name != "utf-8":
@@ -708,7 +761,11 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
             start = min(internal_offset, total_lines)
             end = total_lines if limit == 0 else min(start + limit, total_lines)
             content = "".join(lines)
-            has_more = end < total_lines
+            char_paging = {}
+            if char_paged:
+                char_paging = {"char_offset": char_offset, "total_chars": total_chars}
+                if char_offset + len(content) < total_chars:
+                    char_paging["next_char_offset"] = char_offset + len(content)
 
             return {
                 "success": True,
@@ -718,7 +775,8 @@ async def read_file(path: str, offset: int = 1, limit: int = 0) -> Dict[str, Any
                 "total_lines": total_lines,
                 "offset": start + 1,  # Return 1-based offset
                 "lines_returned": len(lines),
-                "has_more": has_more,
+                "has_more": end < total_lines or "next_char_offset" in char_paging,
+                **char_paging,
                 **file_format,
             }
         else:
@@ -755,7 +813,9 @@ async def write_file(
         limit: Number of lines to replace (for replace_lines mode, must be > 0)
 
     Returns:
-        Dict with success, path, size, and metadata about the write operation
+        Dict with success, path, size (the file's size after the write; append adds
+        appended_bytes), metadata about the write, and warning when content adds
+        invisible/control characters the file didn't have
 
     Note: Line numbers are 1-based to match native Read tool output.
     """
@@ -804,6 +864,14 @@ async def write_file(
         # never leaves a phantom audit entry for a write that never touched disk.
         before_content = _read_file_for_audit(full)
         _log_destructive_op("write", str(full), before_content)
+        fresh_invisible = set(_INVISIBLE_RE.findall(fixed_content)) - set(_INVISIBLE_RE.findall(before_content or ""))
+
+        def _invisible_warning(text: str, first_line: int) -> Dict[str, str]:
+            if not fresh_invisible:
+                return {}
+            lines = enumerate(_split_lines(text), first_line)
+            warning = _invisible_chars_warning(lines, fresh_invisible, "Wrote invisible/control characters the file didn't have")
+            return {"warning": warning} if warning else {}
 
         def _write_with_mode():
             dirpath.mkdir(parents=True, exist_ok=True)
@@ -823,6 +891,7 @@ async def write_file(
                     result["encoding_changed"] = f"{encoding} can't hold this content, so the file is now utf-8"
                 _atomic_write_bytes(full, data)
                 result["size"] = len(data)
+                result.update(_invisible_warning(text, 1))
                 return result
 
             elif mode == "append":
@@ -830,10 +899,15 @@ async def write_file(
                 if full.is_file():
                     encoding, _, existing_eol = _file_profile(full)
                     eol = existing_eol or eol
-                data = _encode_for_file(_to_eol(fixed_content, eol) if eol else fixed_content, encoding, full)
+                text = _to_eol(fixed_content, eol) if eol else fixed_content
+                data = _encode_for_file(text, encoding, full)
+                first_line = 1
+                if fresh_invisible and full.is_file():
+                    first_line = _decode_file_bytes(full.read_bytes())[0].count("\n") + 1
                 with open(full, "ab") as f:
                     f.write(data)
-                result = {"mode": "append", "size": len(data)}
+                result = {"mode": "append", "size": full.stat().st_size, "appended_bytes": len(data)}
+                result.update(_invisible_warning(text, first_line))
                 if full.suffix.lower() in CODE_EXTENSIONS:
                     try:
                         merged_ok, merged_err = _validate_python_syntax(
@@ -889,6 +963,7 @@ async def write_file(
                     "lines_written": len(content_lines),
                     "total_lines": len(new_lines)
                 }
+                result.update(_invisible_warning("".join(content_lines), len(before) + 1))
                 if full.suffix.lower() in CODE_EXTENSIONS:
                     merged_ok, merged_err = _validate_python_syntax("".join(new_lines))
                     if not merged_ok:
@@ -903,7 +978,6 @@ async def write_file(
         response = {
             "success": True,
             "path": str(full),
-            "size": len(fixed_content.encode("utf-8")),
             **result
         }
         if autofix_warnings:
@@ -1215,7 +1289,8 @@ async def edit_file(
         dry_run: If True, return diff without writing
 
     Returns:
-        success, diff, match_results, edits_applied, edits_failed
+        success, diff, match_results, edits_applied, edits_failed, and warning when
+        new_text adds invisible/control characters its old_text didn't have
     """
     try:
         full = _resolve_path(path)
@@ -1236,6 +1311,7 @@ async def edit_file(
         match_results = []
         edits_applied = 0
         edits_failed = 0
+        fresh_invisible = set()
 
         for i, edit in enumerate(edits):
             old_text = edit.get("old_text", "").replace("\r\n", "\n")
@@ -1270,6 +1346,7 @@ async def edit_file(
 
                 line_num = current[:matches[0].start()].count("\n") + 1
                 current = pattern.sub(_with_matching_eol, current)
+                fresh_invisible.update(set(_INVISIBLE_RE.findall(new_text)) - set(old_text))
                 match_result = {"edit_index": i, "status": "applied", "line": line_num}
                 if len(matches) > 1:
                     match_result["replacements"] = len(matches)
@@ -1289,9 +1366,11 @@ async def edit_file(
         diff = ""
         if changes_made:
             # Line endings are preserved by construction, so show changes without \r noise on every line.
+            old_lines = _split_lines(original.replace("\r\n", "\n"))
+            new_lines = _split_lines(current.replace("\r\n", "\n"))
             diff = "".join(difflib.unified_diff(
-                _split_lines(original.replace("\r\n", "\n")),
-                _split_lines(current.replace("\r\n", "\n")),
+                old_lines,
+                new_lines,
                 fromfile=f"a/{full.name}",
                 tofile=f"b/{full.name}"
             ))
@@ -1318,6 +1397,17 @@ async def edit_file(
         line_endings = _line_ending_name(crlf_count, original.count("\n") - crlf_count)
         if line_endings in ("crlf", "mixed"):
             result["line_endings"] = line_endings
+        if fresh_invisible and changes_made and edits_failed == 0:
+            changed = (
+                (j + 1, new_lines[j])
+                for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
+                if tag in ("replace", "insert")
+                for j in range(j1, j2)
+            )
+            lead = "new_text would add" if dry_run else "new_text added"
+            warning = _invisible_chars_warning(changed, fresh_invisible, f"{lead} invisible/control characters its old_text didn't have")
+            if warning:
+                result["warning"] = warning
         if edits_failed > 0:
             # Atomic rollback: nothing hit disk. Scrub the applied-looking
             # signals so the report matches disk truth; keep failure reasons.
@@ -1347,13 +1437,14 @@ async def grep_files(
     ignore_case: bool = False,
     regex: bool = False,
     context_lines: int = 0,
-    max_line_length: int = 500
+    max_line_length: int = 500,
+    exclude_dirs: Optional[List[str]] = None
 ) -> Dict[str, Any]:
     """
     Search for text/regex within file contents.
 
     Args:
-        path: Directory to search
+        path: File or directory to search
         pattern: Text or regex pattern to search for
         max_depth: Max directory depth
         max_results: Max matches to return
@@ -1361,158 +1452,155 @@ async def grep_files(
         ignore_case: Case insensitive search
         regex: Treat pattern as regex (default: substring match)
         context_lines: Number of lines before/after match to include
-        max_line_length: Max chars per line in output (default 500)
+        max_line_length: Max chars per line in output (default 500, 0 = no cap). A longer line
+            is cut to a window around its first match, with an ellipsis on each cut side, and
+            the match gets col (1-based char column of the match in the line).
+        exclude_dirs: Directory names/globs a directory search doesn't descend into (case-insensitive;
+            None = GREP_EXCLUDE_DIRS, [] = none). The searched path itself is never excluded.
+            A directory search also skips binary files (NUL in the first 8 KB).
+
+    Matches are {line, content}. A directory search also gives a match its file, but only
+    when that differs from the previous match's, so each path appears once.
     """
     try:
         full = _resolve_path(path)
         is_single_file = full.is_file()
-        
+
         if not full.exists():
             return {"success": False, "error": f"Path not found: {full}"}
         if not is_single_file and not full.is_dir():
             return {"success": False, "error": f"Path is not a file or directory: {full}"}
-        
+
         # Audit logging - log grep search
         _log_access("grep", str(full), f"pattern='{pattern}' files='{file_pattern}' regex={regex} ignore_case={ignore_case}")
-        
-        # Compile regex or prepare matcher
+
+        try:
+            compiled = re.compile(pattern if regex else re.escape(pattern), re.IGNORECASE if ignore_case else 0)
+        except re.error as e:
+            return {"success": False, "error": f"Invalid regex: {e}"}
+        width = max_line_length if max_line_length and max_line_length > 0 else None
+
+        # Each returns the (start, end) of the first match, or None. Substring search stays off the slower regex engine.
         if regex:
-            flags = re.IGNORECASE if ignore_case else 0
-            try:
-                compiled = re.compile(pattern, flags)
-            except re.error as e:
-                return {"success": False, "error": f"Invalid regex: {e}"}
-            def matches(line):
-                return compiled.search(line) is not None
+            def find(line):
+                m = compiled.search(line)
+                return m.span() if m else None
+        elif ignore_case:
+            needle = pattern.lower()
+            def find(line):
+                low = line.lower()
+                if needle not in low:
+                    return None
+                if len(low) == len(line):
+                    i = low.find(needle)
+                    return i, i + len(needle)
+                # lower() changed the length (U+0130), so its index doesn't map back to line.
+                m = compiled.search(line)
+                return m.span() if m else (0, 0)
         else:
-            if ignore_case:
-                pattern_lower = pattern.lower()
-                def matches(line):
-                    return pattern_lower in line.lower()
-            else:
-                def matches(line):
-                    return pattern in line
+            def find(line):
+                if pattern not in line:
+                    return None
+                i = line.find(pattern)
+                return i, i + len(pattern)
 
-        def _grep_single_file(filepath: Path):
-            """Search a single file and return results."""
-            results = []
+        def _context(lines: List[str], lo: int, hi: int) -> List[str]:
+            return [f"{i + 1}: {_excerpt(lines[i].rstrip(), 0, 0, width)[0]}" for i in range(max(0, lo), min(len(lines), hi))]
+
+        def _grep_file(filepath: Path, budget: int, skip_binary: bool = False) -> Optional[List[Dict[str, Any]]]:
+            """Up to budget matches in one file, or None when it is over the size cap, can't be opened, or is binary and skip_binary is set."""
             try:
-                if filepath.stat().st_size > 2 * 1024 * 1024:  # 2MB
-                    return results
-                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                
-                for line_num, line in enumerate(lines, 1):
-                    if len(results) >= max_results:
-                        break
-                    if matches(line):
-                        result = {
-                            "file": str(filepath),
-                            "line": line_num,
-                            "content": line.rstrip()[:max_line_length]
-                        }
-                        if context_lines > 0:
-                            before = []
-                            after = []
-                            for i in range(max(0, line_num - 1 - context_lines), line_num - 1):
-                                before.append(f"{i+1}: {lines[i].rstrip()[:max_line_length]}")
-                            for i in range(line_num, min(len(lines), line_num + context_lines)):
-                                after.append(f"{i+1}: {lines[i].rstrip()[:max_line_length]}")
-                            if before:
-                                result["before"] = before
-                            if after:
-                                result["after"] = after
-                        results.append(result)
-            except (OSError, UnicodeDecodeError):
-                pass
-            return results
+                if filepath.stat().st_size > GREP_MAX_FILE_BYTES:
+                    return None
+                data = filepath.read_bytes()
+            except OSError:
+                return None
+            if skip_binary and _looks_binary(data):
+                return None
+            # utf-8-sig drops a BOM the way read does, so line 1 columns agree with read's char_offset.
+            lines = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", errors="ignore").readlines()
+            found = []
+            if budget <= 0:
+                return found
+            for line_num, line in enumerate(lines, 1):
+                span = find(line)
+                if span is None:
+                    continue
+                content, cut = _excerpt(line.rstrip(), span[0], span[1], width)
+                entry = {"line": line_num, "content": content}
+                if cut:
+                    entry["col"] = span[0] + 1
+                if context_lines > 0:
+                    before = _context(lines, line_num - 1 - context_lines, line_num - 1)
+                    after = _context(lines, line_num, line_num + context_lines)
+                    if before:
+                        entry["before"] = before
+                    if after:
+                        entry["after"] = after
+                found.append(entry)
+                if len(found) >= budget:
+                    break
+            return found
 
-        # Handle single file grep
         if is_single_file:
-            results = await asyncio.to_thread(_grep_single_file, full)
-            return {
+            found = await asyncio.to_thread(_grep_file, full, max_results)
+            response = {
                 "success": True,
                 "root": str(full.parent),
                 "file": str(full),
                 "pattern": pattern,
                 "regex": regex,
                 "ignore_case": ignore_case,
-                "matches": results,
-                "count": len(results),
-                "files_matched": 1 if results else 0,
-                "files_searched": 1,
-                "truncated": len(results) >= max_results
+                "matches": found or [],
+                "count": len(found or []),
+                "files_matched": 1 if found else 0,
+                "files_searched": 0 if found is None else 1,
+                "truncated": found is not None and len(found) >= max_results,
             }
+            if found is None:
+                response["note"] = f"Not searched: grep skips files over {GREP_MAX_FILE_BYTES // (1024 * 1024)}MB and files it can't open."
+            return response
+
+        excludes = [p.lower() for p in (GREP_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs)]
+        skipped = {"dirs": 0, "files": 0}
 
         def _grep():
             results = []
-            files_searched = 0
-            files_with_matches = set()
+            files_searched = files_matched = 0
 
             for dirpath, dirnames, filenames in os.walk(full):
                 rel_depth = len(Path(dirpath).relative_to(full).parts)
                 if rel_depth >= max_depth:
                     dirnames[:] = []
                     continue
+                if excludes:
+                    kept = [d for d in dirnames if not any(fnmatch.fnmatch(d.lower(), p) for p in excludes)]
+                    skipped["dirs"] += len(dirnames) - len(kept)
+                    dirnames[:] = kept
 
                 for filename in filenames:
-                    if len(results) >= max_results:
-                        return results, files_searched, len(files_with_matches), True
-
                     # Case-insensitive file pattern matching
                     if not fnmatch.fnmatch(filename.lower(), file_pattern.lower()):
                         continue
 
                     filepath = Path(dirpath) / filename
-
-                    # Skip large files
-                    try:
-                        if filepath.stat().st_size > 2 * 1024 * 1024:  # 2MB
-                            continue
-                    except OSError:
+                    found = _grep_file(filepath, max_results - len(results), skip_binary=True)
+                    if found is None:
+                        skipped["files"] += 1
                         continue
+                    files_searched += 1
+                    if found:
+                        files_matched += 1
+                        found[0] = {"file": str(filepath), **found[0]}
+                        results.extend(found)
+                        if len(results) >= max_results:
+                            return results, files_searched, files_matched, True
 
-                    # Try to read as text
-                    try:
-                        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                            lines = f.readlines()
-                        files_searched += 1
-                        
-                        for line_num, line in enumerate(lines, 1):
-                            if matches(line):
-                                files_with_matches.add(str(filepath))
-                                
-                                # Build result with context
-                                result = {
-                                    "file": str(filepath),
-                                    "line": line_num,
-                                    "content": line.rstrip()[:max_line_length]
-                                }
-                                
-                                # Add context lines if requested
-                                if context_lines > 0:
-                                    before = []
-                                    after = []
-                                    for i in range(max(0, line_num - 1 - context_lines), line_num - 1):
-                                        before.append(f"{i+1}: {lines[i].rstrip()[:max_line_length]}")
-                                    for i in range(line_num, min(len(lines), line_num + context_lines)):
-                                        after.append(f"{i+1}: {lines[i].rstrip()[:max_line_length]}")
-                                    if before:
-                                        result["before"] = before
-                                    if after:
-                                        result["after"] = after
-                                
-                                results.append(result)
-                                if len(results) >= max_results:
-                                    return results, files_searched, len(files_with_matches), True
-                    except (OSError, UnicodeDecodeError):
-                        continue
-
-            return results, files_searched, len(files_with_matches), False
+            return results, files_searched, files_matched, False
 
         results, files_searched, files_matched, truncated = await asyncio.to_thread(_grep)
 
-        return {
+        response = {
             "success": True,
             "root": str(full),
             "pattern": pattern,
@@ -1524,6 +1612,12 @@ async def grep_files(
             "files_searched": files_searched,
             "truncated": truncated
         }
+        if skipped["dirs"]:
+            response["dirs_skipped"] = skipped["dirs"]
+            response["exclude_dirs"] = excludes
+        if skipped["files"]:
+            response["files_skipped"] = skipped["files"]
+        return response
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -1834,6 +1928,7 @@ async def fs(
         include_metadata: Include file metadata in list results
         offset: Starting line (1-based, matches native Read tool) for chunked read/write
         limit: Max lines for chunked read (0 = all), or lines to replace in replace_lines mode
+        char_offset/char_limit (kwargs): char paging within the lines a read selects
     """
     action = action.lower().strip()
 
@@ -1841,7 +1936,8 @@ async def fs(
     if action == "read":
         if not path:
             return {"success": False, "error": "path required for read action"}
-        return await read_file(path, offset=offset, limit=limit)
+        return await read_file(path, offset=offset, limit=limit,
+                               char_offset=kwargs.get("char_offset", 0), char_limit=kwargs.get("char_limit", 0))
 
     elif action == "write":
         if not path:
@@ -1909,7 +2005,7 @@ async def fs(
             path or ".", pattern, 
             max_depth=max_depth, max_results=max_results, file_pattern=file_pattern,
             ignore_case=ignore_case, regex=regex, context_lines=context_lines, 
-            max_line_length=max_line_length
+            max_line_length=max_line_length, exclude_dirs=kwargs.get("exclude_dirs")
         )
 
     elif action == "stat":

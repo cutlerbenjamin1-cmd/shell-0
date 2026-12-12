@@ -179,10 +179,20 @@ _TOOL_REGISTRY.register(
         "grep contains all the functionality of bash + powershell filesystem search. "
         "Writes content as given and keeps an existing file's line endings and encoding; new files get exactly what's sent, except .bat/.cmd which use CRLF. "
         "Only .py and .json get repairs, and only when they don't parse. read reports line_endings and encoding when they aren't LF/UTF-8. "
-        "Responses over about 15K chars get cut, so read large files in chunks with offset/limit. "
+        "Responses over about 15K chars get cut, so read large files in chunks with offset/limit; page through very long lines with char_offset/char_limit "
+        "(follow next_char_offset; a cut read's _truncation_resume_offset works as char_offset). "
         "read on .png/.jpg/.jpeg/.gif/.webp/.bmp/.tif/.tiff/.ico returns the image itself, sized to vision limits (tall images as up to 6 slices). "
         "Actions: read, write, edit, delete, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, duplicates. "
-        "edit: [{old_text, new_text, replace_all}], exact text with no re-indenting; fails if old_text matches more than once unless replace_all is set. grep: regex search in directories. "
+        "edit: [{old_text, new_text, replace_all}], exact text with no re-indenting; fails if old_text matches more than once unless replace_all is set. "
+        "write's size is the file size after the write (append adds appended_bytes). "
+        "edit and write warn when they add invisible/control characters (C0/C1, zero-width, bidi, BOM) that weren't there before: "
+        "a \\u061c in a call can arrive as the character itself and \\\\u061c as two backslashes, so spell escapes another way "
+        "(Python: \\U0000061c or \\N{ARABIC LETTER MARK}). "
+        "grep: substring search (regex=true for regex) in a file or directory. Matches are {line, content}, with file only on the first match from each file. "
+        "A line over max_line_length is cut to a window around the match, marked with ellipses, and gets col, the match's 1-based char column "
+        "(read with offset=line, char_offset=col-1 lands on it). "
+        "A directory grep skips binary files and doesn't descend into .git/.venv/venv/node_modules/__pycache__ (exclude_dirs changes that; [] searches everything); "
+        "dirs_skipped / files_skipped say when something was left out. "
         "diff: compare files/strings. hash: SHA256/MD5 checksums. duplicates: find duplicate files by hash."
     ),
     input_schema={
@@ -198,16 +208,19 @@ _TOOL_REGISTRY.register(
             "include_metadata": {"type": "boolean", "description": "For list: include size, type, and mtime for each entry."},
             "offset": {"type": "number", "description": "Starting line (1-based) for read chunk or write insert/replace"},
             "limit": {"type": "number", "description": "Lines to read (0=all) or lines to replace in replace_lines mode"},
+            "char_offset": {"type": "number", "description": "For read: chars to skip within the lines offset/limit select (a line break counts as 1)"},
+            "char_limit": {"type": "number", "description": "For read: max chars to return (0=all); the response has next_char_offset while more remains"},
             "mode": {"type": "string", "enum": ["overwrite", "append", "insert", "replace_lines"], "description": "Write mode (default: overwrite)"},
             "edits": {"type": "array", "description": "For edit: [{old_text, new_text, replace_all}, ...]. A line break in old_text matches LF or CRLF. The batch is all-or-nothing.", "items": {"type": "object"}},
             "dry_run": {"type": "boolean", "description": "For edit: preview diff without writing"},
             "max_depth": {"type": "number", "description": "For grep: max directory depth"},
             "max_results": {"type": "number", "description": "For grep: max matches"},
             "file_pattern": {"type": "string", "description": "For grep: file glob (*.py)"},
+            "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "For grep: directory names/globs not to descend into (default .git, .venv, venv, node_modules, __pycache__; [] = none)"},
             "ignore_case": {"type": "boolean", "description": "For grep: case-insensitive search (default: false)"},
             "regex": {"type": "boolean", "description": "For grep: treat pattern as regex instead of substring (default: false)"},
             "context_lines": {"type": "number", "description": "For grep/diff: lines of context (default: 0/3)"},
-            "max_line_length": {"type": "number", "description": "For grep: max chars per line in output (default: 500)"},
+            "max_line_length": {"type": "number", "description": "For grep: max chars per line in output (default: 500, 0=no cap); longer lines are cut to a window around the match"},
             "path_a": {"type": "string", "description": "For diff: first file path"},
             "path_b": {"type": "string", "description": "For diff: second file path"},
             "content_a": {"type": "string", "description": "For diff: first content string"},
