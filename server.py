@@ -146,13 +146,20 @@ _TOOL_REGISTRY.register(
     name="python_exec",
     func=python_runner.exec_python,
     description=(
-        "Execute Python code with full system access. Returns {success, output, result, error}. "
+        "Execute Python code with full system access. Returns {success, output, stderr, result, error}: "
+        "output is the printed text (plus the traceback on failure), result the last expression's value, "
+        "error {type, message}. "
         "Use for: data processing, file operations, API calls, system automation, any Python task. "
         "Prefer over js_exec unless JS-specific features needed. "
-        "UNLOCKED: all imports (os, subprocess, requests, pathlib), file I/O, network access. "
-        "State persists across calls via a reused worker subprocess, but a timeout or "
-        "crash kills the worker and resets that state on the next call. "
-        "Limits: 30s timeout (PYTHON_EXEC_TIMEOUT env), 100k chars, 2k lines, 20k AST nodes."
+        "UNLOCKED: all imports, file I/O, network access. "
+        "By default code runs in ONE persistent worker shared by every caller, other agents included: "
+        "variables, imported modules (sys.modules), sys.path, cwd and env carry over between calls, so an import "
+        "can return a stale copy of an edited file or a same-named module someone else loaded. "
+        "A timeout or crash kills that worker and resets its state. "
+        "fresh=true runs the call in a new, throwaway interpreter instead (nothing shared or kept; costs "
+        "interpreter startup plus imports): use it when importing your own or project modules. "
+        "Limits: 30s timeout (PYTHON_EXEC_TIMEOUT env), 100k chars, 2k lines, 20k AST nodes; "
+        "output past ~14K chars (OUTPUT_MAX_CHARS) comes back as head + tail."
     ),
     input_schema={
         "type": "object",
@@ -164,6 +171,10 @@ _TOOL_REGISTRY.register(
             "extended_imports": {
                 "type": "boolean",
                 "description": "Pre-import numpy/pandas if available. Default: false."
+            },
+            "fresh": {
+                "type": "boolean",
+                "description": "Run in a new, throwaway interpreter instead of the shared worker: modules load from disk, nothing carries over to or from other calls. Default: false."
             }
         },
         "required": ["code"]

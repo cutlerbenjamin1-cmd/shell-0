@@ -5,7 +5,8 @@ User code runs in a persistent worker subprocess (tools/_python_worker.py), not
 inline on the server's event loop. That buys three things the old inline runner
 could not: a real kill on timeout (SIGKILL, not a best-effort thread nudge),
 isolation from the server's stdout / asyncio loop, and module-level state that
-persists across calls (the worker is reused). Accident-guards (source-size and
+persists across calls (the worker is reused, and shared by every caller;
+fresh=True gives one call its own throwaway worker). Accident-guards (source-size and
 AST-complexity limits) run here in the parent before code is handed to the
 worker; a hard memory cap is applied inside the worker on POSIX (RLIMIT_AS).
 These guards are seatbelts against runaway model output, not a security sandbox
@@ -351,23 +352,29 @@ class Timeout(Exception):
     pass
 
 
-def _build_error_payload(exc, stdout: str, stderr: str, fallback_output: str = "") -> dict:
-    tb = traceback.format_exc() if not isinstance(exc, Timeout) else None
-    if tb == "NoneType: None\n":
-        tb = None
-    message = str(exc)
-    error_dict = {
-        "type": exc.__class__.__name__,
-        "message": message,
-        "traceback": tb,
-    }
-    output = fallback_output or stdout or stderr or message
+def _build_error_payload(exc, output: str = "") -> dict:
     return {
         "success": False,
-        "error": error_dict,
-        "stdout": stdout,
-        "stderr": stderr,
-        "output": output,
+        "error": {"type": exc.__class__.__name__, "message": str(exc)},
+        "output": output or str(exc),
+        "stderr": "",
+    }
+
+
+def _map_worker_response(resp: dict) -> dict:
+    # Text goes out once, in "output": the server's size cap trims that field head+tail, keeping a traceback tail.
+    if resp.get("ok"):
+        return {
+            "success": True,
+            "output": resp.get("stdout", ""),
+            "stderr": resp.get("stderr", ""),
+            "result": resp.get("result"),
+        }
+    return {
+        "success": False,
+        "error": {"type": resp.get("error_type", "Error"), "message": resp.get("error_message", "")},
+        "output": resp.get("output", ""),
+        "stderr": resp.get("stderr", ""),
     }
 
 # ============================================================
@@ -375,8 +382,12 @@ def _build_error_payload(exc, stdout: str, stderr: str, fallback_output: str = "
 # ============================================================
 
 _WORKER_SCRIPT = str(Path(__file__).resolve().parent / "_python_worker.py")
+# -P keeps tools/ (the script's dir) off the worker's sys.path, so shell-0's own modules there
+# (filesystem.py, terminal_exec.py, ...) can't shadow a user's import of the same name.
+_WORKER_ARGS = ("-u", "-P") if sys.version_info >= (3, 11) else ("-u",)
 _READLINE_LIMIT = 256 * 1024 * 1024   # allow large single-line JSON responses
 _WORKER_START_TIMEOUT = 30.0
+_FRESH_EXIT_GRACE = 5.0           # fresh worker: time to exit normally (atexit, flushes) before a kill
 
 _worker = None                    # asyncio.subprocess.Process | None
 _worker_lock = asyncio.Lock()     # serialize access to the single reused worker
@@ -393,7 +404,7 @@ async def _spawn_worker():
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-u", _WORKER_SCRIPT,
+        sys.executable, *_WORKER_ARGS, _WORKER_SCRIPT,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -443,26 +454,84 @@ def _reset_worker() -> None:
     with contextlib.suppress(RuntimeError):
         asyncio.get_running_loop().create_task(_await_proc_exit(proc))
 
+
+async def _roundtrip(proc, request: bytes, reset_note: str) -> dict:
+    """Send one request to a worker and read its reply; any raise means the worker must be discarded."""
+    try:
+        proc.stdin.write(request)
+        await proc.stdin.drain()
+    except Exception as exc:
+        raise RuntimeError(f"python_exec worker write failed: {exc}{reset_note}") from exc
+    try:
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout=float(EXECUTION_TIMEOUT_SECONDS))
+    except asyncio.TimeoutError:
+        raise Timeout(
+            f"Timeout: Execution exceeded limit ({EXECUTION_TIMEOUT_SECONDS}s). "
+            f"The Python worker was terminated{reset_note}."
+        ) from None
+    except Exception as exc:
+        raise RuntimeError(f"python_exec worker read failed: {exc}{reset_note}") from exc
+    if not line:
+        raise RuntimeError(f"python_exec worker exited unexpectedly (crash, OOM, or os._exit){reset_note}.")
+    try:
+        resp = json.loads(line.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        raise RuntimeError(f"malformed worker response: {exc}{reset_note}") from exc
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"malformed worker response: {line[:200]!r}{reset_note}")
+    return resp
+
+
+async def _exec_shared(request: bytes) -> dict:
+    async with _worker_lock:
+        try:
+            worker = await _ensure_worker()
+            return await _roundtrip(worker, request, "; persistent state was reset")
+        except BaseException:
+            # Cancellation included: a worker still busy with an abandoned request would answer the next caller.
+            _reset_worker()
+            raise
+
+
+async def _exec_fresh(request: bytes) -> dict:
+    proc = await _spawn_worker()
+    try:
+        resp = await _roundtrip(proc, request, "")
+        # EOF on stdin ends the worker loop, so the interpreter exits normally (atexit, file flushes).
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=_FRESH_EXIT_GRACE)
+        return resp
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            await _await_proc_exit(proc)
+
 # ============================================================
 #   MAIN EXECUTOR (async)
 # ============================================================
 
-async def exec_python(code: str, extended_imports: bool = False) -> dict:
+async def exec_python(code: str, extended_imports: bool = False, fresh: bool = False) -> dict:
     """
-    Execute Python code in a persistent worker subprocess.
+    Execute Python code in the shared persistent worker, or in a throwaway one.
 
-    State persists across calls (module-level variables, imports, defined
-    functions/classes) because a single worker process is reused. A timeout
-    kills the worker for real; its persistent namespace is reset on the next
-    call.
+    The shared worker is reused by every caller, so module-level variables,
+    imports (sys.modules), sys.path, cwd and env persist across calls - and
+    across agents. A timeout kills it for real; its state resets on the next
+    call. fresh=True spawns a new interpreter for this call only (nothing is
+    shared or kept) and does not wait for the shared worker's lock.
 
     Args:
         code: Python source. Use print() for output; the last expression's
               value is returned in 'result'.
         extended_imports: pre-import numpy (np) and pandas (pd) if installed.
+        fresh: run in a new, throwaway interpreter instead of the shared worker.
 
-    Returns dict: {success, stdout, stderr, result, output} on success, or
-    {success: False, error, stdout, stderr, output} on failure/timeout.
+    Returns dict: {success, output, stderr, result} on success, or
+    {success: False, error: {type, message}, output, stderr} on failure or
+    timeout. output carries the printed text once (plus the traceback on failure).
     """
     original_code = code
 
@@ -471,94 +540,29 @@ async def exec_python(code: str, extended_imports: bool = False) -> dict:
     try:
         code = _auto_fix(code)
         _check_source_limits(code)
-        module = ast.parse(code, mode="exec")
+        module = ast.parse(code, filename="<python_exec>", mode="exec")
         _check_ast_limits(module)
     except ResourceLimitError as exc:
         _log_python_exec(original_code, success=False, error=str(exc))
-        return _build_error_payload(exc, stdout="", stderr="", fallback_output=str(exc))
+        return _build_error_payload(exc)
     except SyntaxError as exc:
         _log_python_exec(original_code, success=False, error=str(exc))
-        return _build_error_payload(exc, stdout="", stderr="", fallback_output=traceback.format_exc())
+        return _build_error_payload(exc, "".join(traceback.format_exception_only(exc)))
     except Exception as exc:
         _log_python_exec(original_code, success=False, error=str(exc))
-        return _build_error_payload(exc, stdout="", stderr="", fallback_output=traceback.format_exc())
+        return _build_error_payload(exc, traceback.format_exc())
 
-    request = json.dumps(
+    request = (json.dumps(
         {"code": code, "extended_imports": bool(extended_imports)},
         ensure_ascii=False,
-    ) + "\n"
+    ) + "\n").encode("utf-8")
 
-    async with _worker_lock:
-        try:
-            worker = await _ensure_worker()
-        except Exception as exc:
-            _reset_worker()
-            _log_python_exec(original_code, success=False, error=str(exc))
-            return _build_error_payload(exc, stdout="", stderr="", fallback_output=str(exc))
-
-        try:
-            worker.stdin.write(request.encode("utf-8"))
-            await worker.stdin.drain()
-        except Exception as exc:
-            _reset_worker()
-            _log_python_exec(original_code, success=False, error=str(exc))
-            return _build_error_payload(
-                exc, stdout="", stderr="",
-                fallback_output="python_exec worker write failed: " + str(exc),
-            )
-
-        try:
-            line = await asyncio.wait_for(
-                worker.stdout.readline(), timeout=float(EXECUTION_TIMEOUT_SECONDS)
-            )
-        except asyncio.TimeoutError:
-            _reset_worker()  # real kill; persistent namespace resets
-            msg = (
-                f"Timeout: Execution exceeded limit ({EXECUTION_TIMEOUT_SECONDS}s). "
-                "The Python worker was terminated; persistent state was reset."
-            )
-            _log_python_exec(original_code, success=False, error="Timeout")
-            return _build_error_payload(Timeout(msg), stdout="", stderr="", fallback_output=msg)
-
-        if not line:
-            _reset_worker()
-            msg = (
-                "python_exec worker exited unexpectedly (crash, OOM, or os._exit); "
-                "persistent state was reset."
-            )
-            _log_python_exec(original_code, success=False, error=msg)
-            return _build_error_payload(RuntimeError(msg), stdout="", stderr="", fallback_output=msg)
-
-    # Map the worker response outside the lock.
     try:
-        resp = json.loads(line.decode("utf-8", errors="replace"))
+        resp = await (_exec_fresh(request) if fresh else _exec_shared(request))
     except Exception as exc:
-        _reset_worker()
-        _log_python_exec(original_code, success=False, error=f"bad worker response: {exc}")
-        return _build_error_payload(
-            RuntimeError(f"malformed worker response: {exc}"),
-            stdout="", stderr="", fallback_output=str(exc),
-        )
+        _log_python_exec(original_code, success=False, error=str(exc))
+        return _build_error_payload(exc)
 
-    if resp.get("ok"):
-        _log_python_exec(original_code, success=True)
-        return {
-            "success": True,
-            "stdout": resp.get("stdout", ""),
-            "stderr": resp.get("stderr", ""),
-            "result": resp.get("result"),
-            "output": resp.get("output", ""),
-        }
-
-    _log_python_exec(original_code, success=False, error=resp.get("error_message", ""))
-    return {
-        "success": False,
-        "error": {
-            "type": resp.get("error_type", "Error"),
-            "message": resp.get("error_message", ""),
-            "traceback": resp.get("traceback"),
-        },
-        "stdout": resp.get("stdout", ""),
-        "stderr": resp.get("stderr", ""),
-        "output": resp.get("output", ""),
-    }
+    payload = _map_worker_response(resp)
+    _log_python_exec(original_code, success=payload["success"], error=payload.get("error", {}).get("message", ""))
+    return payload

@@ -2,17 +2,24 @@
 
 The worker is a persistent subprocess; conftest resets it between tests, so state
 that must persist within a test survives across calls, but never leaks across
-tests.
+tests. fresh=true (a throwaway interpreter per call) is covered in
+test_python_exec_fresh.py.
 """
+import asyncio
+import json
+import os
+import sys
+
 import pytest
 
+import server
 import tools.python_runner as pymod
 
 
 async def test_stdout_capture():
     r = await pymod.exec_python("print('hi there')")
     assert r["success"] is True
-    assert "hi there" in r["stdout"]
+    assert "hi there" in r["output"]
 
 
 async def test_last_expression_result():
@@ -25,7 +32,7 @@ async def test_error_is_structured():
     r = await pymod.exec_python("1 / 0")
     assert r["success"] is False
     assert r["error"]["type"] == "ZeroDivisionError"
-    assert r["error"]["traceback"]
+    assert "Traceback (most recent call last)" in r["output"]
 
 
 async def test_syntax_error_reported_not_crash():
@@ -109,7 +116,86 @@ async def test_fd1_write_does_not_corrupt_protocol():
     # newline-JSON worker protocol (the worker redirects fd 1 to fd 2). (_python_worker)
     r = await pymod.exec_python("import os; os.write(1, b'raw-bytes'); print('after')")
     assert r["success"] is True
-    assert "after" in r["stdout"]
+    assert "after" in r["output"]
+
+
+@pytest.mark.regression
+async def test_printed_text_returned_once():
+    # REGRESSION: the response carried the printed text twice ("stdout" and
+    # "output"), so the 15,000-char response cap fit only ~7,000 printed chars
+    # before print('x' * 9000) was cut. It now travels once, in "output". (2026-12-12)
+    r = await pymod.exec_python("print('x' * 9000)")
+    assert set(r) == {"success", "output", "stderr", "result"}
+    assert r["output"] == "x" * 9000 + "\n"
+    capped = server._truncate_output(dict(r), tool_name="python_exec")
+    assert capped == r  # fits under the default cap untouched
+
+
+async def test_result_not_repeated_in_output():
+    r = await pymod.exec_python("print('shown'); {'a': [1, 2], 'b': 'café'}")
+    assert r["result"] == {"a": [1, 2], "b": "café"}
+    assert r["output"] == "shown\n"
+
+
+@pytest.mark.regression
+async def test_error_carries_traceback_once():
+    # REGRESSION: a failure returned the traceback twice (error.traceback and
+    # output) plus the printed text twice. Now: error is {type, message}; output
+    # is the printed text followed by the traceback, once. (2026-12-12)
+    r = await pymod.exec_python("print('before')\ndef f():\n    return 1 / 0\nf()")
+    assert set(r) == {"success", "error", "output", "stderr"}
+    assert r["error"] == {"type": "ZeroDivisionError", "message": "division by zero"}
+    assert r["output"].startswith("before\n")
+    assert "line 3, in f" in r["output"]
+    assert json.dumps(r).count("Traceback (most recent call last)") == 1
+
+
+async def test_syntax_error_output_points_at_user_code():
+    r = await pymod.exec_python("def broken(:\n    pass")
+    assert r["error"]["type"] == "SyntaxError"
+    assert "<python_exec>" in r["output"] and "^" in r["output"]
+    assert "python_runner" not in r["output"]  # no runner frames, only the submitted code's line
+
+
+async def test_large_output_with_error_keeps_traceback_under_cap():
+    # The server cap trims "output" head + tail, so the traceback at the end survives.
+    r = await pymod.exec_python("print('y' * 30000)\nraise ValueError('boom')")
+    capped = server._truncate_output(dict(r), tool_name="python_exec")
+    assert capped["_truncated_field"] == "output"
+    assert "ValueError: boom" in capped["output"]
+    assert capped["error"]["type"] == "ValueError"
+    assert len(json.dumps(capped, ensure_ascii=False)) <= server.OUTPUT_MAX_CHARS
+
+
+@pytest.mark.regression
+async def test_cancelled_call_does_not_answer_the_next_caller():
+    # REGRESSION: cancelling a call mid-run left the shared worker busy with it,
+    # so the next caller read the cancelled call's reply. A cancelled call now
+    # resets the worker. (2026-12-12)
+    task = asyncio.create_task(pymod.exec_python("import time; time.sleep(1.5); print('late')"))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    (res,) = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(res, asyncio.CancelledError)
+    r = await pymod.exec_python("print('next')")
+    assert r["output"] == "next\n"
+
+
+@pytest.mark.regression
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="python -P needs 3.11+")
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_worker_sys_path_excludes_tools_dir(fresh):
+    # REGRESSION: the worker ran as a script, so tools/ was sys.path[0] and
+    # shell-0's own modules there shadowed same-named user imports. (2026-12-12)
+    tools_dir = os.path.dirname(os.path.abspath(pymod.__file__))
+    code = (
+        "import os, sys, importlib.util\n"
+        f"tools_dir = os.path.normcase({tools_dir!r})\n"
+        "[any(os.path.normcase(os.path.abspath(p or os.getcwd())) == tools_dir for p in sys.path),"
+        " importlib.util.find_spec('terminal_exec') is None]"
+    )
+    r = await pymod.exec_python(code, fresh=fresh)
+    assert r["result"] == [False, True]
 
 
 @pytest.mark.regression

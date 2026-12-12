@@ -60,9 +60,12 @@ async def test_fs_read_image_arrives_as_image_block(tmp_path, png_bytes):
 async def test_python_exec_over_stdio(tmp_path):
     async with connect(env=_audit_env(tmp_path), cwd=str(tmp_path)) as session:
         r = await call(session, "python_exec", {"code": "print('via mcp'); 6 * 7"})
+        f = await call(session, "python_exec", {"code": "'fresh-ok'", "fresh": True})
     assert r["success"] is True
     assert r["result"] == 42
-    assert "via mcp" in r["stdout"]
+    assert r["output"] == "via mcp\n"
+    assert "stdout" not in r  # printed text travels once, in output
+    assert f["success"] is True and f["result"] == "fresh-ok"  # fresh is in the schema and reaches the runner
 
 
 async def test_terminal_over_stdio(tmp_path):
