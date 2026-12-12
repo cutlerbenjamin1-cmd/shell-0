@@ -542,7 +542,7 @@ async def call_tool(name: str, args: dict):
 # ======================================================
 async def main():
     capabilities = server.get_capabilities(NotificationOptions(), {})
-    init = InitializationOptions(server_name="shell-0", server_version="0.2.0", capabilities=capabilities)
+    init = InitializationOptions(server_name="shell-0", server_version="0.4.0", capabilities=capabilities)
     log("Starting stdio server...")
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, init)
