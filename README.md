@@ -9,7 +9,7 @@ This is deliberately not sandboxed. Point it at a machine you control, and under
 - `fs` - filesystem access: read, write, edit, copy, move, mkdir, rmdir, list, tree, search, grep, stat, diff, hash, touch, head, tail, and duplicate detection. 50 MB read cap (`FS_MAX_READ_BYTES`), no file-watcher race conditions. Content is written as sent: an existing file keeps its line endings and encoding (UTF-8, UTF-8 BOM, UTF-16, Latin-1), and new files get exactly what was sent, except `.bat`/`.cmd`, which use CRLF. Only `.py` and `.json` get repairs (code fences, smart-quote delimiters), only when the content doesn't parse, and a repair is kept only if it makes the content parse. A Python write that still won't parse is rejected; other file types are never rewritten. `edit` replaces exact text with no re-indenting and fails if `old_text` matches more than once, unless `replace_all` is set. `write` reports the file's size after the write (`append` adds `appended_bytes`). `edit` and `write` add a `warning` when they insert invisible or control characters (C0/C1 controls, zero-width, bidi, BOM) that the file, or the edit's `old_text`, didn't already have: some MCP clients turn a backslash-u escape in tool-call arguments into the character itself, and the result looks identical in most diffs. `read` pages through very long lines with `char_offset`/`char_limit` (follow `next_char_offset`). `grep` searches a file or a directory for a substring, or a regex with `regex=true`. Matches are `{line, content}`, and a directory search names the file only on the first match from each file. A line longer than `max_line_length` is cut to a window around the match, marked with ellipses, and gets `col`, the match's 1-based column, so `read` with `offset=line, char_offset=col-1` lands on it. A directory grep skips binary files and doesn't descend into `.git`, `.venv`, `venv`, `node_modules` or `__pycache__`; `exclude_dirs` replaces that list (`[]` searches everything), and `dirs_skipped` / `files_skipped` report what was left out. `read` on an image (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`, `.tif`, `.ico`) returns the image itself as an MCP image block, so the model actually sees it: fitted to vision limits, with tall images split top to bottom into up to 6 slices so text stays legible. That fitting uses Pillow; without it, small PNG/JPEG/GIF/WebP files are sent unchanged and anything else asks you to install it.
 - `python_exec` - run Python with the full standard library and whatever is installed in the server's environment. By default code runs in one persistent worker subprocess shared by every caller, so module-level state (variables, imported modules, `sys.path`, cwd, env) survives across calls, and a timeout is a real `SIGKILL` of the worker, not a best-effort nudge - the next call just gets a fresh one. Because imports stay cached in that shared worker, a module edited on disk, or a same-named module another caller loaded first, can come back stale: `fresh=true` runs one call in a new, throwaway interpreter instead, which loads modules from disk and shares nothing with other calls, at the cost of interpreter startup. Printed text comes back once, in `output` (followed by the traceback on failure); `result` holds the last expression's value and `error` is `{type, message}`. Broken code gets fence and quote repairs, kept only if the result parses.
 - `js_exec` - run JavaScript in a real Node.js process. A `state` object persists across calls, loaded from and saved to a JSON file on disk; concurrent calls are serialized so they can't race that file. Requires Node.js on PATH.
-- `terminal` - run shell commands (cmd.exe on Windows, bash elsewhere), with optional background jobs you can poll and kill. A timeout kills the whole process tree it spawned, not just the top-level command. cmd.exe refuses multi-line commands, because it would silently run only the first line. On Windows, `shell='wsl'` runs the command as a bash script in WSL with no cmd quoting in between, so `%`, quotes and multi-line scripts are safe, and its timeouts and kills stop only that command's own processes. Output decodes correctly from UTF-8, the Windows OEM code page, or UTF-16, and keeps its indentation.
+- `terminal` - run shell commands (cmd.exe on Windows, bash elsewhere), with optional background jobs you can poll and kill. A timeout kills the whole process tree it spawned, not just the top-level command, and still returns what the command printed before it. Cancelling a call from the client (Esc in Claude Code) kills the tree the same way. Output goes to files in the temp folder (`shell0-terminal`) instead of pipes, so a call returns as soon as the shell exits even if the command left something running (`start`, `Start-Process`, `cmd &`), and a running command is not killed when the server process dies or shuts down (a client that kills the server's whole process tree still takes it down). stdin is empty, so nothing ever waits for input. `bg_status` shows the tail of a running job's output. cmd.exe refuses multi-line commands, because it would silently run only the first line. On Windows, `shell='wsl'` runs the command as a bash script in WSL with no cmd quoting in between, so `%`, quotes and multi-line scripts are safe, and its timeouts and kills stop only that command's own processes. Output decodes correctly from UTF-8, UTF-16, or the Windows ANSI or OEM code page (chosen per line, whichever reads as text), and keeps its indentation.
 
 ## Forensic audit (on by default)
 
@@ -73,6 +73,34 @@ If you did not install it as a package, point `python` at `server.py` with an ab
 ```
 
 On Windows, if the command is not found, use the full path to the installed `shell-0.exe` (in your pipx/venv Scripts directory) or to `python.exe`, with forward slashes or escaped backslashes. There is a ready-to-edit copy in `example_config.json`.
+
+## Wake-up for background jobs (Claude Code, optional)
+
+A `terminal` job started with `run_in_background=true` ends silently: the model has to poll `bg_status` to notice. In Claude Code, the optional hook `hooks/terminal-bg-wake.py` fixes that. When a background job ends, shell-0 writes a small record, `bg-<task_id>.json`, to the `shell0-terminal` temp folder: status, exit code, duration and the first 200 characters of the command, never the output. The hook waits for that record and wakes the session with one status line, and the model reads the output with `bg_status`. A job you stop with `bg_kill` stays quiet.
+
+Copy the file into your project's `.claude/hooks/` folder and register it in `.claude/settings.json`. The matcher is `mcp__<server name>__terminal`, so `mcp__shell-0__terminal` for a server named `shell-0` as above:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "mcp__shell-0__terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python .claude/hooks/terminal-bg-wake.py",
+            "asyncRewake": true,
+            "timeout": 660
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook needs only the Python standard library (use `python3` where that is the command's name). It runs in the background, waits at most 630 seconds (a job is capped at 600), and if no record ever appears, for example because the server restarted, it wakes the session to say so. The server and the hook find the folder through the system temp directory, so they must run as the same user on the same machine.
 
 ## Running over HTTP (optional)
 

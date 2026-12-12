@@ -1,19 +1,22 @@
 """
 Terminal execution tool - unrestricted shell command execution.
-Simple asyncio subprocess with proper stdin isolation.
+Child output goes to spool files, not pipes, so a child never blocks on or dies with this server.
 """
 import asyncio
 import contextlib
 import itertools
+import json
 import math
 import platform
 import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import os
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -198,7 +201,8 @@ class BackgroundTask:
     proc: Any = field(default=None, repr=False)
     _collector: Any = field(default=None, repr=False)
     marker: Optional[str] = None
-    stdin_data: Optional[bytes] = None
+    spool: str = ""
+    exited: Any = field(default=None, repr=False)
     shell: str = "default"
 
 
@@ -207,6 +211,7 @@ BACKGROUND_TASKS: Dict[str, BackgroundTask] = {}
 
 def _bg_cleanup() -> None:
     """Purge completed background tasks older than BG_CLEANUP_AGE."""
+    _retry_spool_leftovers()
     now = time.time()
     expired = [
         tid for tid, t in BACKGROUND_TASKS.items()
@@ -216,7 +221,7 @@ def _bg_cleanup() -> None:
         del BACKGROUND_TASKS[tid]
 
 
-async def _kill_proc(proc: asyncio.subprocess.Process) -> None:
+async def _kill_proc(proc: subprocess.Popen) -> None:
     """Kill a process, handling process trees on both platforms.
 
     taskkill runs off the event loop (asyncio.to_thread) - this used to call
@@ -303,7 +308,7 @@ async def _signal_wsl_task(marker: str) -> None:
         pass
 
 
-async def _stop_proc(proc: asyncio.subprocess.Process, marker: Optional[str] = None) -> None:
+async def _stop_proc(proc: subprocess.Popen, marker: Optional[str] = None) -> None:
     """Stop a process. WSL tasks get their marker signalled and only the wsl.exe client killed, with no taskkill /T."""
     if marker is None:
         await _kill_proc(proc)
@@ -323,19 +328,47 @@ def _wsl_deadline_hit(marker: Optional[str], exit_code: Optional[int], elapsed: 
 #   SPAWNING AND OUTPUT
 # ============================================================
 
-_oem_codec: Optional[str] = None
+_codecs: Dict[str, str] = {}
 
 
-def _get_oem_codec() -> str:
-    global _oem_codec
-    if _oem_codec is None:
+def _get_codec(code_page: str) -> str:
+    """Codec of the Windows ANSI ("ACP") or OEM ("OEMCP") code page."""
+    if code_page not in _codecs:
         try:
             import ctypes
-            _oem_codec = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
-            "".encode(_oem_codec)
+            codec = f"cp{getattr(ctypes.windll.kernel32, 'Get' + code_page)()}"
+            "".encode(codec)
         except Exception:
-            _oem_codec = "cp437"
-    return _oem_codec
+            codec = "cp1252" if code_page == "ACP" else "cp437"
+        _codecs[code_page] = codec
+    return _codecs[code_page]
+
+
+def _text_score(text: str) -> int:
+    """How much a line's non-ASCII characters read as text rather than as another code page's mojibake."""
+    # Text has accented letters inside words and punctuation at word edges; a wrong code page gives the opposite.
+    score = 0
+    for i, ch in enumerate(text):
+        if ch.isascii():
+            continue
+        prev = text[i - 1] if i else " "
+        nxt = text[i + 1] if i + 1 < len(text) else " "
+        prev_letter = prev.isascii() and prev.isalpha()
+        next_letter = nxt.isascii() and nxt.isalpha()
+        cat = unicodedata.category(ch)
+        if cat in ("Lu", "Ll") and "LATIN" in unicodedata.name(ch, ""):
+            case_break = (prev_letter and prev.islower() and ch.isupper()) or (
+                next_letter and ch.islower() and nxt.isupper())
+            score += 1 if (prev_letter or next_letter) and not case_break else -1
+        elif ch == "\u2019":  # apostrophe: fits inside words too
+            score += 1
+        elif cat[0] in "PS" and not 0x2500 <= ord(ch) <= 0x259F:
+            inside = (prev_letter and next_letter) or (cat in ("Ps", "Pi") and prev_letter) or (
+                cat in ("Pe", "Pf") and next_letter)
+            score += -1 if inside else 1
+        elif cat[0] == "L":
+            score -= 1
+    return score
 
 
 def _decode_output(data: bytes) -> str:
@@ -357,13 +390,28 @@ def _decode_output(data: bytes) -> str:
     if platform.system() != "Windows":
         return data.decode("utf-8", errors="replace")
 
-    # Per line, since one stream can mix UTF-8 programs with cmd builtins that write the OEM code page.
+    # Per line: one stream can mix UTF-8, OEM (cmd builtins, PowerShell) and ANSI (python -I skips PYTHONUTF8) writers.
     decoded = []
+    guesses = []
     for line in data.split(b"\n"):
         try:
             decoded.append(line.decode("utf-8"))
+            continue
         except UnicodeDecodeError:
-            decoded.append(line.decode(_get_oem_codec(), errors="replace"))
+            pass
+        oem = line.decode(_get_codec("OEMCP"), errors="replace")
+        try:
+            ansi = line.decode(_get_codec("ACP"))
+        except UnicodeDecodeError:
+            decoded.append(oem)
+            continue
+        guesses.append((len(decoded), ansi, _text_score(ansi) - _text_score(oem)))
+        decoded.append(oem)
+    # A tied line follows the stream's overall lean; with no lean it stays OEM.
+    lean = sum(diff for _, _, diff in guesses)
+    for index, ansi, diff in guesses:
+        if diff > 0 or (diff == 0 and lean > 0):
+            decoded[index] = ansi
     return "\n".join(decoded)
 
 
@@ -385,40 +433,186 @@ def _child_env() -> Dict[str, str]:
     return env
 
 
-async def _spawn(command: str, cwd: Optional[str], wsl_args: Optional[List[str]] = None) -> asyncio.subprocess.Process:
-    if wsl_args is not None:
-        return await asyncio.create_subprocess_exec(
-            "wsl.exe", *wsl_args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_child_env(),
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+# Files, not pipes: grandchildren inherit a pipe and hold the call open, and it breaks (killing writers) if the server dies.
+SPOOL_DIR = Path(tempfile.gettempdir()) / "shell0-terminal"
+SPOOL_STALE_AGE = 86400  # an orphan's output stays readable for a day after a server restart
+BG_TAIL_BYTES = 8192
+_spool_leftovers: set = set()
+_spool_swept = False
 
-    # CRITICAL: stdin=DEVNULL prevents child from inheriting parent's stdin
-    # which is the MCP JSON-RPC channel. Without this, Python subprocesses
-    # hang because they interfere with MCP communication during initialization.
-    if platform.system() == "Windows":
-        return await asyncio.create_subprocess_shell(
-            command,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+
+def _new_spool() -> str:
+    """Base path for one run's .out/.err/.in files. The first call also clears files older than SPOOL_STALE_AGE."""
+    global _spool_swept
+    SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+    if not _spool_swept:
+        _spool_swept = True
+        cutoff = time.time() - SPOOL_STALE_AGE
+        for path in SPOOL_DIR.iterdir():
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+    return str(SPOOL_DIR / f"{os.getpid()}-{uuid.uuid4().hex[:12]}")
+
+
+def _write_done_marker(task: "BackgroundTask") -> None:
+    """Atomic bg-<task_id>.json for hooks that wait on a background task: status only, never output (it may hold injected text)."""
+    record = {
+        "task_id": task.task_id, "status": task.status, "exit_code": task.exit_code,
+        "seconds": round((task.end_time or time.time()) - task.start_time, 1), "command": task.command[:200],
+    }
+    final = SPOOL_DIR / f"bg-{task.task_id}.json"
+    try:
+        tmp = final.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(tmp, final)
+    except OSError:
+        pass
+
+
+def _discard_spool(spool: str) -> None:
+    for ext in (".out", ".err", ".in"):
+        try:
+            os.remove(spool + ext)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _spool_leftovers.add(spool + ext)  # a detached grandchild still has it open
+
+
+def _retry_spool_leftovers() -> None:
+    for path in list(_spool_leftovers):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        _spool_leftovers.discard(path)
+
+
+def _read_spool(path: str, limit: Optional[int] = None) -> tuple:
+    """Read a spool file, or only its last `limit` bytes from a line start. Returns (data, bytes left out)."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - limit) if limit else 0
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return b"", 0
+    cut = data.find(b"\n") + 1 if start else 0
+    if 0 < cut < len(data):
+        # A whole first line means no half character; skipping \n's NUL keeps UTF-16 aligned.
+        cut += data[cut] == 0
+        data = data[cut:]
+        start += cut
+    return data, start
+
+
+def _spool_output(spool: str, success: Optional[bool], limit: Optional[int] = None) -> str:
+    """What the run has printed. success=None means it did not finish, so there is no completion placeholder."""
+    out, out_skipped = _read_spool(spool + ".out", limit)
+    err, err_skipped = _read_spool(spool + ".err", limit)
+    if success is None and not (out.strip() or err.strip()):
+        return ""
+    output = _build_output(out, err, bool(success))
+    skipped = out_skipped + err_skipped
+    return f"[truncated: {skipped} bytes omitted]\n{output}" if skipped else output
+
+
+def _spawn(command: str, cwd: Optional[str], spool: str, wsl_args: Optional[List[str]] = None,
+           stdin_data: Optional[bytes] = None) -> subprocess.Popen:
+    with open(spool + ".out", "wb") as out, open(spool + ".err", "wb") as err:
+        if wsl_args is not None:
+            with open(spool + ".in", "wb") as script:
+                script.write(stdin_data or b"")
+            with open(spool + ".in", "rb") as script:
+                return subprocess.Popen(
+                    ["wsl.exe", *wsl_args],
+                    stdin=script, stdout=out, stderr=err,
+                    env=_child_env(),
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+
+        # CRITICAL: stdin=DEVNULL prevents child from inheriting parent's stdin
+        # which is the MCP JSON-RPC channel. Without this, Python subprocesses
+        # hang because they interfere with MCP communication during initialization.
+        if platform.system() == "Windows":
+            return subprocess.Popen(
+                command, shell=True,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                cwd=cwd,
+                env=_child_env(),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        return subprocess.Popen(
+            command, shell=True, executable="/bin/bash",
+            stdin=subprocess.DEVNULL, stdout=out, stderr=err,
             cwd=cwd,
             env=_child_env(),
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            start_new_session=True,
         )
-    return await asyncio.create_subprocess_shell(
-        command,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        executable="/bin/bash",
-        cwd=cwd,
-        env=_child_env(),
-        start_new_session=True,
-    )
+
+
+def _watch_exit(proc: subprocess.Popen) -> asyncio.Future:
+    """Future for the exit code, set from a thread blocked in wait(), so any event loop type works."""
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+
+    def wait() -> None:
+        code = proc.wait()
+        try:
+            loop.call_soon_threadsafe(lambda: exited.done() or exited.set_result(code))
+        except RuntimeError:
+            pass  # the loop is closed: the server is shutting down
+
+    threading.Thread(target=wait, name=f"terminal-wait-{proc.pid}", daemon=True).start()
+    return exited
+
+
+_DETACHED: set = set()  # strong refs, so cleanup started by a cancelled call isn't garbage-collected mid-run
+
+
+def run_detached(coro) -> None:
+    """Run cleanup in a task of its own: MCP cancellation is level-triggered, so a cancelled call can't await it."""
+    task = asyncio.get_running_loop().create_task(coro)
+    _DETACHED.add(task)
+    task.add_done_callback(_DETACHED.discard)
+
+
+def cancelled_by_client() -> bool:
+    """True if the MCP client cancelled this call (Esc), False if the server itself is shutting down."""
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+        ctx = request_ctx.get()
+        responder = ctx.session._in_flight.get(ctx.request_id)
+    except (ImportError, LookupError, AttributeError):
+        return True
+    return responder is None or bool(getattr(responder, "cancelled", True))
+
+
+def _kill_after_cancel(proc: subprocess.Popen, marker: Optional[str], command: str, cwd: Optional[str], shell: str) -> None:
+    run_detached(_stop_proc(proc, marker))
+    _log_terminal_exec(command, cwd=cwd, success=False, error="Cancelled by the client: process tree killed", shell=shell)
+
+
+async def _wait_or_stop(proc: subprocess.Popen, exited: asyncio.Future, timeout: float,
+                        marker: Optional[str]) -> bool:
+    """Wait for the shell itself to exit; at the deadline stop its tree. True if it had to be stopped."""
+    grace = WSL_TIMEOUT_GRACE_SECONDS if marker else 0
+    try:
+        await asyncio.wait_for(asyncio.shield(exited), timeout=timeout + grace)
+        return False
+    except asyncio.TimeoutError:
+        await _stop_proc(proc, marker)
+        try:
+            await asyncio.wait_for(asyncio.shield(exited), timeout=10)
+        except asyncio.TimeoutError:
+            pass
+        return True
 
 
 def _cap_output(text: str) -> str:
@@ -432,30 +626,27 @@ def _cap_output(text: str) -> str:
 
 
 async def _bg_collector(task: BackgroundTask, timeout: float) -> None:
-    """Collect output from a background process."""
+    """Wait for a background process and store its result."""
     try:
-        grace = WSL_TIMEOUT_GRACE_SECONDS if task.marker else 0
-        stdout, stderr = await asyncio.wait_for(task.proc.communicate(task.stdin_data), timeout=timeout + grace)
-        task.exit_code = task.proc.returncode
-        task.status = "completed" if task.exit_code == 0 else "failed"
-        task.output = _cap_output(_build_output(stdout, stderr, task.exit_code == 0))
-        if _wsl_deadline_hit(task.marker, task.exit_code, time.time() - task.start_time, timeout):
+        stopped = await _wait_or_stop(task.proc, task.exited, timeout, task.marker)
+        task.exit_code = task.exited.result() if task.exited.done() and not stopped else -1
+        if stopped or _wsl_deadline_hit(task.marker, task.exit_code, time.time() - task.start_time, timeout):
             task.status = "timeout"
-            task.output = f"[Background task timed out after {timeout}s]\n{task.output}"
-
-    except asyncio.TimeoutError:
-        await _stop_proc(task.proc, task.marker)
-        await task.proc.wait()
-        task.status = "timeout"
-        task.exit_code = -1
-        task.output = f"[Background task timed out after {timeout}s]"
+            printed = _spool_output(task.spool, None, MAX_BG_OUTPUT_BYTES // 2)
+            task.output = f"[Background task timed out after {timeout}s]" + (f"\n{printed}" if printed else "")
+        else:
+            task.status = "completed" if task.exit_code == 0 else "failed"
+            task.output = _spool_output(task.spool, task.exit_code == 0, MAX_BG_OUTPUT_BYTES // 2)
+        task.output = _cap_output(task.output)
 
     except Exception as e:
         task.status = "failed"
         task.exit_code = -1
         task.output = f"[Background collector error: {e}]"
 
+    _discard_spool(task.spool)
     task.end_time = time.time()
+    _write_done_marker(task)
     _log_terminal_exec(
         task.command, cwd=task.cwd,
         success=(task.status == "completed"),
@@ -532,16 +723,20 @@ async def terminal_exec(
         if running >= MAX_BACKGROUND_TASKS:
             return {"success": False, "error": f"Max {MAX_BACKGROUND_TASKS} concurrent background tasks."}
         
+        spool = ""
         try:
-            proc = await _spawn(command, cwd, wsl_args)
+            spool = _new_spool()
+            proc = _spawn(command, cwd, spool, wsl_args, stdin_data)
         except Exception as e:
+            if spool:
+                _discard_spool(spool)
             return {"success": False, "error": f"Failed to spawn background task: {e}"}
         
         task_id = uuid.uuid4().hex[:8]
         task = BackgroundTask(
             task_id=task_id, command=command, cwd=cwd,
             status="running", start_time=start, proc=proc,
-            marker=marker, stdin_data=stdin_data, shell=shell,
+            marker=marker, spool=spool, exited=_watch_exit(proc), shell=shell,
         )
         task._collector = asyncio.create_task(_bg_collector(task, timeout))
         BACKGROUND_TASKS[task_id] = task
@@ -561,28 +756,37 @@ async def terminal_exec(
             "message": f"Running in background. Check with terminal(bg_status='{task_id}').",
         }
     
+    spool = ""
     try:
-        proc = await _spawn(command, cwd, wsl_args)
+        spool = _new_spool()
+        proc = _spawn(command, cwd, spool, wsl_args, stdin_data)
+        exited = _watch_exit(proc)
 
         try:
-            grace = WSL_TIMEOUT_GRACE_SECONDS if marker else 0
-            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data), timeout=timeout + grace)
-            exit_code = proc.returncode
-        except asyncio.TimeoutError:
-            await _stop_proc(proc, marker)
-            await proc.wait()
-            _log_terminal_exec(command, cwd=cwd, success=False, error=f"Timeout after {timeout}s", shell=shell)
-            return {
+            stopped = await _wait_or_stop(proc, exited, timeout, marker)
+        except asyncio.CancelledError:
+            if cancelled_by_client():
+                _kill_after_cancel(proc, marker, command, cwd, shell)
+            raise
+        if stopped:
+            printed = _spool_output(spool, None)
+            _log_terminal_exec(command, cwd=cwd, success=False, error=f"Timeout after {timeout}s",
+                               output=printed, shell=shell)
+            result = {
                 "success": False,
                 "error": f"Command timed out after {timeout}s",
                 "command": command,
                 "cwd": cwd,
                 "duration_seconds": time.time() - start,
             }
+            if printed:
+                result["output"] = printed
+            return result
         
+        exit_code = exited.result()
         duration = time.time() - start
         success = exit_code == 0
-        output = _build_output(stdout, stderr, success)
+        output = _spool_output(spool, success)
         _log_terminal_exec(command, cwd=cwd, success=success, exit_code=exit_code, output=output, shell=shell)
 
         result = {
@@ -607,6 +811,9 @@ async def terminal_exec(
             "command": command,
             "cwd": cwd,
         }
+    finally:
+        if spool:
+            _discard_spool(spool)
 
 
 # ============================================================
@@ -631,6 +838,9 @@ def _do_bg_status(task_id: str) -> Dict:
         result["output"] = task.output
     else:
         result["pid"] = task.proc.pid if task.proc else None
+        tail = _spool_output(task.spool, None, BG_TAIL_BYTES)
+        if tail:
+            result["output"] = tail
     return result
 
 
@@ -642,13 +852,20 @@ async def _do_bg_kill(task_id: str) -> Dict:
     if task.status != "running":
         return {"success": False, "error": f"Task '{task_id}' is already {task.status}."}
     
+    if task._collector and not task._collector.done():
+        task._collector.cancel()
     await _stop_proc(task.proc, task.marker)
+    try:
+        await asyncio.wait_for(asyncio.shield(task.exited), timeout=10)
+    except asyncio.TimeoutError:
+        pass
     task.status = "killed"
     task.end_time = time.time()
     task.exit_code = -9
-    task.output = "[Killed by user]"
-    if task._collector and not task._collector.done():
-        task._collector.cancel()
+    printed = _spool_output(task.spool, None, MAX_BG_OUTPUT_BYTES // 2)
+    task.output = _cap_output("[Killed by user]" + (f"\n{printed}" if printed else ""))
+    _discard_spool(task.spool)
+    _write_done_marker(task)
     _log_terminal_exec(task.command, cwd=task.cwd, success=False, error="Killed by user")
     return {"success": True, "task_id": task_id, "status": "killed"}
 

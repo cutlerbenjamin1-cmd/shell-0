@@ -5,12 +5,21 @@ sleeper) - the tool is unsandboxed, so the suite must never run anything
 destructive.
 """
 import asyncio
+import contextlib
+import importlib.util
+import json
+import os
+import re
 import shutil
+import signal
+import site
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
+import anyio
 import pytest
 
 import tools.terminal_exec as termmod
@@ -250,7 +259,7 @@ def test_decode_output(data, expected):
 @windows_only
 @pytest.mark.regression
 def test_decode_output_falls_back_per_line_to_oem():
-    codec = termmod._get_oem_codec()
+    codec = termmod._get_codec("OEMCP")
     assert termmod._decode_output("café\n".encode(codec)) == "café\n"
     data = "日本語\n".encode("utf-8") + "café\n".encode(codec) + "—\n".encode("utf-8")
     assert termmod._decode_output(data) == "日本語\ncafé\n—\n"
@@ -380,3 +389,471 @@ def test_audit_keeps_every_record_in_one_clock_tick(audit_on, frozen_clock):
         termmod._log_terminal_exec(f"echo {i}")
     records = sorted(audit_on["exec_audit"].rglob("*_terminal_ok.sh"))
     assert [f"echo {i}" in r.read_text(encoding="utf-8") for i, r in enumerate(records)] == [True] * 3
+
+
+# ----------------- spool files, cancel and the wake hook (2026-12-12) -----------------
+# Child output goes to files in SPOOL_DIR, not pipes. Each test gets its own SPOOL_DIR under
+# tmp_path, and every background task a test starts ends inside that test.
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HOOK = REPO_ROOT / "hooks" / "terminal-bg-wake.py"
+_REAL_SPOOL_DIR = termmod.SPOOL_DIR
+
+ansi_oem_437 = pytest.mark.skipif(
+    not IS_WINDOWS or termmod._get_codec("ACP") != "cp1252" or termmod._get_codec("OEMCP") != "cp437",
+    reason="cases are written for the cp1252 ANSI and cp437 OEM code pages",
+)
+
+
+@pytest.fixture(autouse=True)
+def spool_dir(tmp_path, monkeypatch):
+    """A per-test SPOOL_DIR, so spool files and done markers never touch the real temp folder."""
+    d = tmp_path / "shell0-terminal"
+    monkeypatch.setattr(termmod, "SPOOL_DIR", d)
+    monkeypatch.setattr(termmod, "_spool_swept", False)
+    monkeypatch.setattr(termmod, "_spool_leftovers", set())
+    return d
+
+
+def _pid_alive(pid: int) -> bool:
+    if IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            kernel32.GetExitCodeProcess(wintypes.HANDLE(handle), ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _force_kill(pid: int) -> None:
+    """Cleanup for a process a failing test left behind."""
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _pid_in(path: Path):
+    with contextlib.suppress(OSError):
+        text = path.read_text()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+async def _read_pid(path: Path, within: float = 15):
+    deadline = time.time() + within
+    while (pid := _pid_in(path)) is None and time.time() < deadline:
+        await asyncio.sleep(0.05)
+    return pid
+
+
+async def _gone(pid: int, within: float) -> bool:
+    deadline = time.time() + within
+    while _pid_alive(pid):
+        if time.time() > deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
+async def _wait_file(path: Path, within: float) -> bool:
+    deadline = time.time() + within
+    while not path.exists():
+        if time.time() > deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
+async def _detached_cleanup_done(within: float = 10) -> None:
+    """Let the kill that a cancel started in its own task finish before this test's loop closes."""
+    deadline = time.time() + within
+    while termmod._DETACHED and time.time() < deadline:
+        await asyncio.sleep(0.05)
+
+
+def _job(tmp_path: Path, tag: str, seconds: float):
+    """A command whose Python process writes <tag>.started (its pid) at once and <tag>.done after `seconds`."""
+    started, done = tmp_path / f"{tag}.started", tmp_path / f"{tag}.done"
+    code = (f"import os, time, pathlib; pathlib.Path(r'{started}').write_text(str(os.getpid())); "
+            f"time.sleep({seconds}); pathlib.Path(r'{done}').write_text('x')")
+    return f'"{sys.executable}" -c "{code}"', started, done
+
+
+async def _bg_wait(task_id: str, within: float = 30) -> dict:
+    deadline = time.time() + within
+    while True:
+        status = await termmod.terminal_exec(bg_status=task_id)
+        if status["status"] != "running" or time.time() > deadline:
+            return status
+        await asyncio.sleep(0.1)
+
+
+async def _bg_stop(task_id: str) -> None:
+    task = termmod.BACKGROUND_TASKS.get(task_id)
+    if task is not None and task.status == "running":
+        await termmod.terminal_exec(bg_kill=task_id)
+
+
+@pytest.mark.regression
+async def test_detached_grandchild_does_not_hold_the_call(tmp_path):
+    # REGRESSION: a process the command left running (start, Start-Process, `cmd &`) inherited
+    # the stdout pipe and held the call open until the timeout. Output now goes to files, so the
+    # call returns when the shell itself exits. (2026-12-09)
+    pid_file = tmp_path / "grandchild.pid"
+    code = f"import os, time, pathlib; pathlib.Path(r'{pid_file}').write_text(str(os.getpid())); time.sleep(30)"
+    launch = f'"{sys.executable}" -c "{code}"'
+    command = f'start "" /b {launch} & echo launched' if IS_WINDOWS else f"{launch} & echo launched"
+    start = time.time()
+    r = await termmod.terminal_exec(command=command, timeout=60)
+    elapsed = time.time() - start
+    pid = await _read_pid(pid_file)
+    try:
+        assert r["success"] is True, r
+        assert "launched" in r["output"]
+        assert elapsed < 15, elapsed
+        assert pid is not None and _pid_alive(pid)  # it keeps running; only its later output is lost
+    finally:
+        if pid:
+            _force_kill(pid)
+
+
+@pytest.mark.regression
+async def test_timeout_keeps_printed_output_and_kills_the_tree():
+    # REGRESSION: a command that hit its timeout came back with only the error, so what it had
+    # printed before hanging was lost. (2026-12-08)
+    r = await termmod.terminal_exec(
+        command=f"\"{sys.executable}\" -u -c \"import os, time; print('pid', os.getpid(), flush=True); time.sleep(60)\"",
+        timeout=3,
+    )
+    assert r["success"] is False and "timed out" in r["error"]
+    found = re.search(r"pid (\d+)", r.get("output", ""))
+    assert found, r
+    assert await _gone(int(found.group(1)), within=10)
+
+
+async def test_timeout_with_no_output_has_no_output_key():
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "import time; time.sleep(60)"', timeout=2)
+    assert "timed out" in r["error"]
+    assert "output" not in r
+
+
+@pytest.mark.regression
+async def test_bg_status_shows_the_tail_while_running():
+    # REGRESSION: bg_status of a running task showed no output until the task ended. (2026-12-08)
+    r = await termmod.terminal_exec(
+        command=f"\"{sys.executable}\" -u -c \"import time; [(print('line', i, flush=True), time.sleep(0.1)) for i in range(50)]\"",
+        run_in_background=True, timeout=60,
+    )
+    task_id = r["task_id"]
+    try:
+        status = {}
+        for _ in range(200):
+            status = await termmod.terminal_exec(bg_status=task_id)
+            if status["status"] != "running" or "line 3" in status.get("output", ""):
+                break
+            await asyncio.sleep(0.05)
+        assert status["status"] == "running" and "line 3" in status["output"], status
+        assert "pid" in status
+        status = await _bg_wait(task_id)
+        assert status["status"] == "completed" and "line 49" in status["output"], status
+    finally:
+        await _bg_stop(task_id)
+
+
+async def test_bg_status_tail_is_capped_and_bg_kill_keeps_the_output():
+    r = await termmod.terminal_exec(
+        command=f"\"{sys.executable}\" -u -c \"import time; [print('x' * 99, n) for n in range(2000)]; print('end', flush=True); time.sleep(60)\"",
+        run_in_background=True, timeout=120,
+    )
+    task_id = r["task_id"]
+    try:
+        status = {}
+        for _ in range(300):
+            status = await termmod.terminal_exec(bg_status=task_id)
+            if "end" in status.get("output", ""):
+                break
+            await asyncio.sleep(0.05)
+        out = status["output"]
+        assert out.startswith("[truncated: ") and len(out) < termmod.BG_TAIL_BYTES + 200, out[:200]
+        assert out.splitlines()[1].startswith("x" * 99)  # the tail starts on a whole line
+        assert (await termmod.terminal_exec(bg_kill=task_id))["status"] == "killed"
+        status = await termmod.terminal_exec(bg_status=task_id)
+        assert status["output"].startswith("[Killed by user]\n") and "1999" in status["output"]
+    finally:
+        await _bg_stop(task_id)
+
+
+async def test_bg_timeout_keeps_output_and_kills_the_tree():
+    r = await termmod.terminal_exec(
+        command=f"\"{sys.executable}\" -u -c \"import os, time; print('pid', os.getpid(), flush=True); time.sleep(60)\"",
+        run_in_background=True, timeout=2,
+    )
+    status = await _bg_wait(r["task_id"])
+    assert status["status"] == "timeout", status
+    found = re.search(r"pid (\d+)", status["output"])
+    assert found, status
+    assert await _gone(int(found.group(1)), within=10)
+
+
+@ansi_oem_437
+@pytest.mark.regression
+@pytest.mark.parametrize("data,expected", [
+    (b"\x96 \x92 caf\xe9", "– ’ café"),  # ANSI, as `python -I` prints it
+    (b"caf\x82 - ' ??????", "café - ' ??????"),  # OEM, as cmd's echo prints it
+    (b"M\x81nchen", "München"),  # OEM; 0x81 is undefined in cp1252
+    (b"M\xfcnchen", "München"),
+    (b"na\xefve", "naïve"),
+    (b"na\x8bve", "naïve"),
+    (b"don\x92t", "don’t"),
+    (b"\x93Hello\x94", "“Hello”"),
+    (b"20\xb0C", "20°C"),
+    (b"\x80100", "€100"),
+    (b"a\xa4o", "año"),
+    (b"a\xf1o", "año"),
+    (b"\xb3   \xc3\xc4\xc4\xc4folder", "│   ├───folder"),  # OEM box drawing (tree)
+    (b"caf\x82\r\n\x96 caf\xe9\r\nplain", "café\r\n– café\r\nplain"),  # one stream, both pages
+])
+def test_decode_output_tells_ansi_from_oem(data, expected):
+    # REGRESSION: `python -I` ignores PYTHONUTF8 and prints in the ANSI code page, which came back
+    # decoded as OEM mojibake ("–" as "û", "’" as "Æ") and misled two agents. (2026-12-12)
+    assert termmod._decode_output(data) == expected
+
+
+@ansi_oem_437
+async def test_ansi_and_oem_writers_decode_live():
+    r = await termmod.terminal_exec(command=f"\"{sys.executable}\" -I -c \"print('– ’ café')\"")
+    assert r["output"] == "– ’ café"
+    r = await termmod.terminal_exec(command="echo café naïve München")
+    assert r["output"] == "café naïve München"
+
+
+# --- Esc and shutdown: a cancel from the client kills the command, a server shutdown does not ---
+
+@pytest.mark.regression
+async def test_cancelled_call_kills_the_process_tree(tmp_path):
+    # REGRESSION: a foreground call interrupted with Esc ran on to completion after the
+    # cancel, and the agent carried on believing nothing had run. A cancel now kills the command's
+    # process tree, like a timeout. With no MCP request in context, every cancel counts. (2026-12-12)
+    command, started, done = _job(tmp_path, "cancel", 6)
+    call = asyncio.ensure_future(termmod.terminal_exec(command=command, timeout=60))
+    pid = await _read_pid(started)
+    assert pid is not None
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    try:
+        assert await _gone(pid, within=5)  # well before the job's own 6 s are up
+        assert not done.exists()
+    finally:
+        await _detached_cleanup_done()
+        _force_kill(pid)
+
+
+async def _start_tool_call(client, command: str):
+    with contextlib.suppress(Exception):  # the client gets "Request cancelled" back
+        await client.call_tool("terminal", {"command": command, "timeout": 60})
+
+
+@pytest.mark.regression
+async def test_mcp_client_cancel_kills_the_process_tree(tmp_path):
+    # The same regression through the real server: Esc makes the client send
+    # notifications/cancelled for the request, and the command's tree must go with it.
+    import server
+    from mcp import types
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    command, started, done = _job(tmp_path, "esc", 6)
+    pid = None
+    try:
+        async with create_connected_server_and_client_session(server.server) as client:
+            async with anyio.create_task_group() as tg:
+                request_id = client._request_id  # the id the next request gets
+                tg.start_soon(_start_tool_call, client, command)
+                pid = await _read_pid(started)
+                assert pid is not None
+                await client.send_notification(types.ClientNotification(types.CancelledNotification(
+                    params=types.CancelledNotificationParams(requestId=request_id, reason="Esc"))))
+                assert await _gone(pid, within=5)
+                tg.cancel_scope.cancel()
+        assert not done.exists()
+    finally:
+        await _detached_cleanup_done()
+        if pid:
+            _force_kill(pid)
+
+
+@pytest.mark.regression
+async def test_server_shutdown_leaves_the_command_running(tmp_path):
+    # A server going down mid-call is not a cancel from the client: the command must run on, so a
+    # restart can't leave a half-done job behind. Only a client cancel kills.
+    import server
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    command, started, done = _job(tmp_path, "shutdown", 2)
+    pid = None
+    try:
+        async with create_connected_server_and_client_session(server.server) as client:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_start_tool_call, client, command)
+                pid = await _read_pid(started)
+                assert pid is not None
+                tg.cancel_scope.cancel()
+        # Leaving the session shut the server down with the call still in flight.
+        assert await _wait_file(done, within=15)
+    finally:
+        if pid:
+            _force_kill(pid)
+
+
+def _read_line(stream, within: float):
+    """readline with a deadline, so a server that never answers fails the test instead of hanging it."""
+    box = []
+    reader = threading.Thread(target=lambda: box.append(stream.readline()), daemon=True)
+    reader.start()
+    reader.join(within)
+    return box[0] if box else b""
+
+
+def _wait_file_sync(path: Path, within: float) -> bool:
+    deadline = time.time() + within
+    while not path.exists():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("background", [False, True])
+def test_command_outlives_a_killed_server(tmp_path, background):
+    # REGRESSION: when the server process died (restarted to free RAM), a running command died
+    # with it at its next write to the dead server's pipe: a 10,000-file copy stopped at 2,327.
+    # Output now goes to files, so the command runs on. (2026-12-06)
+    from mcp.types import LATEST_PROTOCOL_VERSION
+
+    started, done = tmp_path / "job.started", tmp_path / "job.done"
+    code = (f"import os, time, pathlib; pathlib.Path(r'{started}').write_text(str(os.getpid())); "
+            f"[(print('tick', i, flush=True), time.sleep(0.2)) for i in range(15)]; "
+            f"pathlib.Path(r'{done}').write_text('x')")
+    command = f'"{sys.executable}" -u -c "{code}"'
+    server_py = str(REPO_ROOT / "server.py")
+    argv = [sys.executable, server_py]
+    if IS_WINDOWS:
+        # A venv's python.exe is a launcher with the real interpreter as its child. Start the real
+        # one, so killing this pid kills the server and nothing else; -S plus addsitedir gives it
+        # this environment's packages and no others.
+        boot = ("import runpy, site, sys; "
+                + "".join(f"site.addsitedir({d!r}); " for d in site.getsitepackages())
+                + f"sys.argv = [{server_py!r}]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        argv = [getattr(sys, "_base_executable", sys.executable), "-S", "-c", boot]
+    env = dict(os.environ, SHELL0_AUDIT_DISABLE="1", TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+    proc = subprocess.Popen(argv, cwd=str(tmp_path), env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def send(message):
+        proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    try:
+        send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "shell-0-tests", "version": "0"}}})
+        assert b'"result"' in _read_line(proc.stdout, 60)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "terminal",
+            "arguments": {"command": command, "timeout": 60, "run_in_background": background}}})
+        assert _wait_file_sync(started, 30)
+    finally:
+        proc.kill()  # the server process only, not its tree
+        proc.wait(10)
+    pid = _pid_in(started)
+    try:
+        assert _wait_file_sync(done, 20)
+    finally:
+        if pid:
+            _force_kill(pid)
+
+
+# --- optional Claude Code wake hook (hooks/terminal-bg-wake.py) ---
+
+def test_wake_hook_watches_the_folder_terminal_writes():
+    spec = importlib.util.spec_from_file_location("terminal_bg_wake", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert hook.SPOOL_DIR == _REAL_SPOOL_DIR
+
+
+async def test_background_end_writes_a_status_only_marker(spool_dir):
+    # The wake hook reads this record. It must never carry output, which can hold text a model would act on.
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "print(2 * 212121); raise SystemExit(3)"',
+                                    run_in_background=True, timeout=60)
+    status = await _bg_wait(r["task_id"])
+    assert status["status"] == "failed" and "424242" in status["output"]
+    record = json.loads((spool_dir / f"bg-{r['task_id']}.json").read_text(encoding="utf-8"))
+    assert set(record) == {"task_id", "status", "exit_code", "seconds", "command"}
+    assert record["status"] == "failed" and record["exit_code"] == 3
+    assert "424242" not in json.dumps(record)
+    assert not list(spool_dir.glob("bg-*.tmp"))
+
+
+async def _run_hook(spool_dir: Path, tool_input: dict, tool_response) -> tuple:
+    """Run the hook the way Claude Code does, with its temp folder pointed at this test's SPOOL_DIR parent."""
+    temp = str(spool_dir.parent)
+    env = dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp)
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "mcp__shell-0__terminal",
+               "tool_input": tool_input, "tool_response": tool_response}
+    start = time.time()
+    done = await asyncio.to_thread(subprocess.run, [sys.executable, str(HOOK)], input=json.dumps(payload).encode(),
+                                   capture_output=True, env=env, timeout=60)
+    return done.returncode, done.stderr.decode("utf-8", "replace"), time.time() - start
+
+
+async def test_wake_hook_wakes_when_a_background_task_ends(spool_dir):
+    # A foreground call is not its business: it exits 0 at once.
+    rc, err, took = await _run_hook(spool_dir, {"command": "echo x"}, {"success": True, "output": "x"})
+    assert rc == 0 and not err.strip() and took < 10
+
+    # A finished task wakes the session (exit 2) with a status line only, never the output.
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "import time; time.sleep(1); print(2 * 212121)"',
+                                    run_in_background=True, timeout=60)
+    blocks = [{"type": "text", "text": json.dumps(r)}]
+    rc, err, _ = await _run_hook(spool_dir, {"command": "x", "run_in_background": True}, blocks)
+    assert rc == 2, err
+    assert f"task {r['task_id']} completed (exit 0)" in err and "bg_status" in err
+    assert "424242" not in err
+
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "raise SystemExit(3)"',
+                                    run_in_background=True, timeout=60)
+    rc, err, _ = await _run_hook(spool_dir, {"run_in_background": True}, r)
+    assert rc == 2 and "failed (exit 3)" in err, err
+
+
+async def test_wake_hook_stays_quiet_for_a_killed_task(spool_dir):
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "import time; time.sleep(60)"',
+                                    run_in_background=True, timeout=60)
+    try:
+        hook = asyncio.ensure_future(_run_hook(spool_dir, {"run_in_background": True}, r))
+        await asyncio.sleep(1)
+        assert (await termmod.terminal_exec(bg_kill=r["task_id"]))["status"] == "killed"
+        rc, err, _ = await hook
+        assert rc == 0 and not err.strip(), err
+    finally:
+        await _bg_stop(r["task_id"])

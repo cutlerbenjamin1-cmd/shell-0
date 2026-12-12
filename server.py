@@ -256,8 +256,17 @@ _TOOL_REGISTRY.register(
         "UNRESTRICTED - full privileges, no sandboxing. "
         "Windows: cmd.exe, Unix: bash. cmd.exe refuses multi-line commands, because it would only run the first line. "
         "On Windows, shell='wsl' runs the command as a bash script in WSL without going through cmd, so quoting, % and multi-line scripts are safe; timeouts and bg_kill stop only that command's own processes. "
-        "Process is KILLED at timeout (hard max 600s); default 120s foreground / 600s background. "
-        "Background: run_in_background=true returns task_id; pass timeout=600 for long jobs. Use bg_status/bg_kill/bg_list to manage. For jobs >600s launch detached via 'powershell Start-Process -WindowStyle Hidden' and self-log to a file. "
+        "Process tree is KILLED at timeout (hard max 600s) and the error comes with the output printed so far; default 120s foreground / 600s background. "
+        "stdin is empty (NUL on Windows, /dev/null elsewhere), so nothing waits for input; on Windows `timeout /t N` fails: wait with `powershell Start-Sleep N`. "
+        "The call returns when the shell exits: what it leaves running (start, Start-Process, `cmd &`, GUI apps) keeps going, but its later output is not captured. "
+        "Output goes to files in the temp folder's shell0-terminal directory, not pipes, so a running command survives the server dying (unless the client kills the server's whole process tree). "
+        "On Windows, non-UTF-8 output is decoded per line as the ANSI or OEM code page, whichever reads as text. "
+        "Background: run_in_background=true returns task_id and pid; pass timeout=600 for long jobs. bg_status shows the output tail while it runs; bg_kill/bg_list manage. "
+        "If the optional hooks/terminal-bg-wake.py asyncRewake hook is configured in Claude Code (see the README), a background task that ends wakes the session with its status and exit code only: read the output with bg_status. A task you bg_kill stays quiet. "
+        "Without that hook background tasks end SILENTLY: poll bg_status or arm a Monitor on the pid, or make a foreground call: in the main conversation Claude Code moves a call still running at 120 s to the background and notifies when it ends (subagent calls just block). "
+        "In Claude Code, several calls in one message run one after another, not in parallel. "
+        "Cancelling a foreground call (Esc) kills the command's process tree like a timeout; whatever it already did stays done. A server shutdown does not kill it. "
+        "For jobs >600s launch detached via 'powershell Start-Process -WindowStyle Hidden' and self-log to a file. "
         "For file ops prefer fs; for Python prefer python_exec."
     ),
     input_schema={
@@ -269,9 +278,9 @@ _TOOL_REGISTRY.register(
             },
             "cwd": {"type": "string", "description": "Working directory. Default: current dir. With shell='wsl' it can be a Windows or Linux path."},
             "shell": {"type": "string", "enum": ["default", "wsl"], "description": "'default' is cmd.exe on Windows and bash elsewhere. 'wsl' (Windows only) runs bash inside WSL with no cmd quoting in between."},
-            "timeout": {"type": "number", "description": "Seconds before the process is KILLED. Default: 120 foreground / 600 background. Max: 600. For >600s jobs launch detached via 'powershell Start-Process -WindowStyle Hidden' and log to a file."},
-            "run_in_background": {"type": "boolean", "description": "Run command in background, return task_id immediately. Default: false."},
-            "bg_status": {"type": "string", "description": "Get status/output of a background task by task_id."},
+            "timeout": {"type": "number", "description": "Seconds before the process tree is KILLED; the output so far comes back with the error. Default: 120 foreground / 600 background. Max: 600. For >600s jobs launch detached via 'powershell Start-Process -WindowStyle Hidden' and log to a file."},
+            "run_in_background": {"type": "boolean", "description": "Run command in background, return task_id immediately. Without the wake hook it ends silently: poll bg_status or arm a Monitor. Default: false."},
+            "bg_status": {"type": "string", "description": "Get status/output of a background task by task_id (the output tail while it runs)."},
             "bg_kill": {"type": "string", "description": "Kill a running background task by task_id."},
             "bg_list": {"type": "boolean", "description": "List all background tasks with status. Set true."},
             "description": {"type": "string", "description": "Brief description for logging (e.g., 'Install deps')."}
