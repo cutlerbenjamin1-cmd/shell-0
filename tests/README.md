@@ -121,6 +121,7 @@ read the incident first.
 | Directory grep skips dependency dirs and binaries | `test_fs_grep_read_write.py::test_grep_skips_default_dirs_and_binary_files` | 2026-12-12: a repo-wide grep walked `.venv` and `__pycache__`, and `.pyc` and site-packages hits crowded out the real ones under the response cap. |
 | `write` knows what a big or UTF-16 file already held | `test_fs_grep_read_write.py::test_write_knows_what_a_big_or_utf16_file_already_held` | 2026-12-12: the invisible-character check compared against the audit copy of the old file, a placeholder over 1 MB that also decoded UTF-16 as UTF-8, so writes warned about characters the file already had. It now compares against the file decoded the way `read` decodes it. |
 | grep searches UTF-16 files | `test_fs_grep_read_write.py::test_grep_reads_utf16_files_by_their_bom` | 2026-12-12: grep decoded every file as UTF-8, so a BOM-marked UTF-16 file (what PowerShell writes) was searched but could never match. It now picks the codec from the BOM, like `read`. |
+| A subagent's background task doesn't wake the main session | `test_terminal.py::test_wake_hook_ignores_a_subagents_background_task` | 2026-12-12: hooks also fire inside subagents, so a subagent's background job woke the main session, which never started it. The hook now exits quietly when its input carries `agent_id`. |
 
 ## Adding tests
 

@@ -24,6 +24,9 @@ def main() -> int:
         data = json.load(sys.stdin)
     except ValueError:
         return 0
+    # A subagent's call: the wake would land in the main session, which didn't start the task.
+    if data.get("agent_id"):
+        return 0
     if (data.get("tool_input") or {}).get("run_in_background") is not True:
         return 0
     found = TASK_ID.search(json.dumps(data.get("tool_response", "")))

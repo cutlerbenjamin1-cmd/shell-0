@@ -814,12 +814,12 @@ async def test_background_end_writes_a_status_only_marker(spool_dir):
     assert not list(spool_dir.glob("bg-*.tmp"))
 
 
-async def _run_hook(spool_dir: Path, tool_input: dict, tool_response) -> tuple:
+async def _run_hook(spool_dir: Path, tool_input: dict, tool_response, **extra) -> tuple:
     """Run the hook the way Claude Code does, with its temp folder pointed at this test's SPOOL_DIR parent."""
     temp = str(spool_dir.parent)
     env = dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp)
     payload = {"hook_event_name": "PostToolUse", "tool_name": "mcp__shell-0__terminal",
-               "tool_input": tool_input, "tool_response": tool_response}
+               "tool_input": tool_input, "tool_response": tool_response, **extra}
     start = time.time()
     done = await asyncio.to_thread(subprocess.run, [sys.executable, str(HOOK)], input=json.dumps(payload).encode(),
                                    capture_output=True, env=env, timeout=60)
@@ -844,6 +844,19 @@ async def test_wake_hook_wakes_when_a_background_task_ends(spool_dir):
                                     run_in_background=True, timeout=60)
     rc, err, _ = await _run_hook(spool_dir, {"run_in_background": True}, r)
     assert rc == 2 and "failed (exit 3)" in err, err
+
+
+@pytest.mark.regression
+async def test_wake_hook_ignores_a_subagents_background_task(spool_dir):
+    # REGRESSION: hooks also fire inside subagents, and their wake landed in the main session,
+    # which never started the task. The input's agent_id marks a subagent's call. (2026-12-12)
+    r = await termmod.terminal_exec(command=f'"{sys.executable}" -c "print(1)"', run_in_background=True, timeout=60)
+    try:
+        rc, err, took = await _run_hook(spool_dir, {"run_in_background": True}, r,
+                                        agent_id="agent-a1b2", agent_type="general-purpose")
+        assert rc == 0 and not err.strip() and took < 10, err
+    finally:
+        await _bg_stop(r["task_id"])
 
 
 async def test_wake_hook_stays_quiet_for_a_killed_task(spool_dir):
