@@ -516,6 +516,21 @@ def _decode_file_bytes(data: bytes) -> Tuple[str, str, bytes]:
         return data.decode("latin-1"), "latin-1", b""
 
 
+def _invisible_in_file(path: Path) -> Optional[set]:
+    """Invisible/control characters a file already holds, decoded the way read decodes it; None if too big or unreadable."""
+    try:
+        if not path.is_file():
+            return set()
+        if path.stat().st_size > MAX_READ_BYTES:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    encoding, bom = _detect_bom(data)
+    text = data[len(bom):].decode(encoding, errors="replace") if encoding else _decode_file_bytes(data)[0]
+    return set(_INVISIBLE_RE.findall(text))
+
+
 def _encode_for_file(text: str, encoding: str, full: Path) -> bytes:
     try:
         return text.encode(encoding)
@@ -864,7 +879,9 @@ async def write_file(
         # never leaves a phantom audit entry for a write that never touched disk.
         before_content = _read_file_for_audit(full)
         _log_destructive_op("write", str(full), before_content)
-        fresh_invisible = set(_INVISIBLE_RE.findall(fixed_content)) - set(_INVISIBLE_RE.findall(before_content or ""))
+        # Compared against the decoded file, not before_content: the audit copy is a placeholder over 1 MB and misreads UTF-16.
+        already_there = _invisible_in_file(full)
+        fresh_invisible = set() if already_there is None else set(_INVISIBLE_RE.findall(fixed_content)) - already_there
 
         def _invisible_warning(text: str, first_line: int) -> Dict[str, str]:
             if not fresh_invisible:
@@ -1517,8 +1534,10 @@ async def grep_files(
                 return None
             if skip_binary and _looks_binary(data):
                 return None
-            # utf-8-sig drops a BOM the way read does, so line 1 columns agree with read's char_offset.
-            lines = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", errors="ignore").readlines()
+            # Decode by BOM (UTF-16/32 too) and drop it the way read does, so line 1 columns agree with read's char_offset.
+            bom_encoding = _detect_bom(data)[0]
+            codec = _BOM_READ_CODECS.get(bom_encoding, "utf-8-sig")
+            lines = io.TextIOWrapper(io.BytesIO(data), encoding=codec, errors="ignore").readlines()
             found = []
             if budget <= 0:
                 return found

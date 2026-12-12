@@ -171,6 +171,22 @@ async def test_grep_col_agrees_with_read_on_a_bom_file(tmp_path):
     assert rr["content"] == word
 
 
+@pytest.mark.regression
+async def test_grep_reads_utf16_files_by_their_bom(tmp_path):
+    # REGRESSION: grep decoded every file as UTF-8, so a UTF-16 file was searched but never matched. (2026-12-12)
+    (tmp_path / "le.txt").write_bytes(b"\xff\xfe" + "first\r\nneedle here\r\n".encode("utf-16-le"))
+    (tmp_path / "be.txt").write_bytes(b"\xfe\xff" + "needle on top\n".encode("utf-16-be"))
+    r = await fsmod.fs(action="grep", path=str(tmp_path / "le.txt"), pattern="needle")
+    assert [(m["line"], m["content"]) for m in r["matches"]] == [(2, "needle here")]
+    r = await fsmod.fs(action="grep", path=str(tmp_path), pattern="needle")
+    assert sorted(Path(f).name for f in _matched_files(r)) == ["be.txt", "le.txt"]
+    p = tmp_path / "long16.txt"
+    p.write_bytes(b"\xff\xfe" + ("x" * 40 + " needle tail\n").encode("utf-16-le"))
+    m = (await fsmod.fs(action="grep", path=str(p), pattern="needle", max_line_length=5))["matches"][0]
+    rr = await fsmod.fs(action="read", path=str(p), char_offset=m["col"] - 1, char_limit=6)
+    assert rr["content"] == "needle"
+
+
 async def test_grep_single_file_over_the_size_cap_says_it_was_skipped(tmp_path):
     p = tmp_path / "big.txt"
     p.write_bytes(b"z" * (fsmod.GREP_MAX_FILE_BYTES + 10))
@@ -319,6 +335,26 @@ async def test_write_warns_only_about_characters_the_file_lacked(tmp_path):
     assert "U+0000 control character on line 2" in r["warning"]
     r = await fsmod.fs(action="write", path=str(p), content="plain\r\ntext" + TAB + "\n", mode="overwrite")
     assert "warning" not in r
+
+
+@pytest.mark.regression
+async def test_write_knows_what_a_big_or_utf16_file_already_held(tmp_path):
+    # REGRESSION: write compared against the audit copy, a placeholder over 1 MB that also misreads
+    # UTF-16, so it warned about characters the file already had. (2026-12-12)
+    form_feed = chr(12)
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a\n" * 600_000 + ("page" + form_feed + "break\n").encode())
+    r = await fsmod.fs(action="write", path=str(big), content="more" + form_feed + "\n", mode="append")
+    assert "warning" not in r
+    r = await fsmod.fs(action="write", path=str(big), content="new" + form_feed + "\n")
+    assert "warning" not in r
+    u16 = tmp_path / "u16.txt"
+    u16.write_bytes(b"\xff\xfe" + ("one" + ZERO_WIDTH_SPACE + "\r\n").encode("utf-16-le"))
+    r = await fsmod.fs(action="write", path=str(u16), content="one" + ZERO_WIDTH_SPACE + " changed\n")
+    assert "warning" not in r
+    assert u16.read_bytes().startswith(b"\xff\xfe")
+    r = await fsmod.fs(action="write", path=str(u16), content="two" + RTL_MARK + "\n")
+    assert "U+200F" in r["warning"]
 
 
 # -------------------- grep: excluded dirs and binary files --------------------
